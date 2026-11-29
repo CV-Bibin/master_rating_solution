@@ -514,12 +514,23 @@ export async function runAiWorkflow(projectId, parsedTask, onStepComplete, optio
       const isStep1 = sIdx === 0;
       const isStep2 = sIdx === 1;
 
-      const selectedTaskData = buildSelectedTaskData(
+     const selectedTaskData = buildSelectedTaskData(
         parsedTask,
         step.requiredInputKeys || []
       );
 
-      // ⚡ GROQ TOKEN SAVER: Step 2 only evaluates Google Maps API places (`liveMapsContext`), NOT the TryRating candidates!
+      // ⚡ GROQ TOKEN SAVER:
+      // In Step 1, keep at most 5 candidate results (just enough to check local exact-name traps)
+      if (isStep1 && Array.isArray(selectedTaskData.results)) {
+        selectedTaskData.results = selectedTaskData.results.slice(0, 5).map((r) => ({
+          rank: r.rank,
+          name: r.name,
+          address: r.address,
+          category: r.category,
+          lat_lng: r.lat_lng || r.pinLatLng,
+        }));
+      }
+      // In Step 2, delete `results` completely — Step 2 only evaluates `liveMapsContext`!
       if (isStep2 && selectedTaskData.results) {
         delete selectedTaskData.results;
       }
@@ -540,6 +551,8 @@ SYSTEM RULES:
 - USER PHYSICAL POSITION OVERRIDE: The user is definitively ${userPhysicalStatus}. Base your logic on this exact physical status using strict rectangle bounding box math.
 - EXPLICIT LOCATION & SECTION 10.7.6 / 10.7.7 OVERRIDE (CRITICAL):
   * If the query contains an explicit city, town, village, district, or locality name (e.g., "Surat", "Kottayam, Kerala", "Vengara", "മലപ്പുറം വേങ്ങര ഗേൾസ് സ്കൂൾ"), set \`locationIntent: "Explicit Location"\`, \`viewportStatus: "EXPLICIT_LOCATION"\`, and set \`boundaryHighlight\` to the clean English name of that specific town/locality.
+  * If the query contains a specific neighborhood, market area, or commercial zone inside a city (e.g., "Benachiti, Durgapur" or "Koramangala, Bangalore"), set \`boundaryHighlight\` to that specific neighborhood (e.g., "Benachiti, Durgapur") rather than just the outer city name!
+   - Estimate the true geographic coordinates of that specific neighborhood for \`anchorCoordinates\`.
   * NEVER copy \`viewport_center_lat_lng\` or \`user_lat_lng\` into \`anchorCoordinates\` when an Explicit Location is present! Estimate the true coordinates of that named locality.
   * SECTION 10.7.7 TRAP (CATEGORY + LOCATION WORDING):
     - Compare query wording carefully: e.g. \`[hotel kilkenny]\` (exact name of a specific prominent hotel "Hotel Kilkenny" -> \`isNavigational: true\` for that exact hotel, while other hotels in Kilkenny are \`Excellent\`) vs. \`[Kilkenny hotel]\` or \`[Malappuram Vengara Girls School]\` (generic category + location where no single entity matches the exact wording -> classify \`queryType\` as \`"Type C: Category Query"\` and set \`isNavigational: false\`).
@@ -565,32 +578,31 @@ Return ONLY the valid JSON requested by this workflow step.
         : `
 You are an AI map quality rating assistant executing STEP 2 (REAL-WORLD DISCOVERY).
 
-CRITICAL RULES FOR GROQ JSON OUTPUT (DO NOT VIOLATE):
-1. Return ONLY valid, complete JSON matching this exact structure:
+CRITICAL RULES FOR STEP 2:
+1. Evaluate ALL ${compactMapsArray.length} places from LIVE GOOGLE MAPS API RESULTS below.
+2. DO NOT re-type names, categories, addresses, or coordinates (our system merges them automatically by \`rank\`).
+3. STRICT RELEVANCE FILTERING (Set \`"isRelevant": false\` when):
+   - Wrong chain or brand (e.g., query asks for a specific brand, result is a different brand).
+   - Wrong category or cuisine/service sub-type (e.g., "Vehicle Repair" for "CNG Station", "North Indian Restaurant" for "Eastern Indian Meals", "ATM" when user explicitly asked for a "Bank Branch").
+   - Permanently closed or does not satisfy Step 1's \`userIntent\`.
+4. LOCATION BOUNDARY CHECK (\`isStrictlyInsideLocation\`):
+   - If Step 1 has an Explicit Location (e.g., "Nileshwaram"), set \`"isStrictlyInsideLocation": true\` ONLY if the place's address is inside that requested town/locality; set \`false\` if it is in a different town.
+   - If Step 1 has NO Explicit Location modifier, set \`"isStrictlyInsideLocation": true\` for all places.
+5. Return ONLY valid, closed JSON in this exact minimalist format:
 {
   "realWorldDiscovery": {
-    "intentSource": "Derived from Step 1 userIntent",
-    "anchorCoordinates": "${anchorCoords ? `${anchorCoords[0]}, ${anchorCoords[1]}` : ""}",
-    "radiusLimitKm": 50,
-    "rejectedOutlierCount": 0,
-    "topMatches": [
+    "intentSource": "Short summary of Step 1 userIntent",
+    "evaluations": [
       {
         "rank": 1,
-        "realWorldName": "...",
-        "realWorldCategory": "...",
-        "realWorldAddress": "...",
-        "realWorldLatLng": "...",
-        "distanceFromAnchorKm": "0.21",
         "isRelevant": true,
-        "relevanceReason": "Keep under 12 words.",
         "isStrictlyInsideLocation": true,
-        "verificationNotes": "Keep under 8 words."
+        "relevanceReason": "Short 8-12 word reason why relevant or auto-hidden.",
+        "verificationNotes": "Short 5-8 word note."
       }
     ]
   }
 }
-2. KEEP \`relevanceReason\` AND \`verificationNotes\` VERY SHORT (under 12 words each) so the JSON never gets cut off by token limits!
-3. Output ALL ${compactMapsArray.length} places from LIVE GOOGLE MAPS API RESULTS inside \`topMatches\`. If a place is irrelevant, include it with \`"isRelevant": false\`.
 
 STEP 1 OUTPUT:
 ${previousStepContext}
@@ -599,9 +611,8 @@ LIVE GOOGLE MAPS API RESULTS (${compactMapsArray.length} Places):
 ${liveMapsContext}
 
 TASK:
-Return ONLY valid, closed JSON.
+Return ONLY valid, closed JSON evaluating every rank from 1 to ${compactMapsArray.length}.
 `;
-
       const rawResult = await executeWithAutoHealing(prompt);
       let safeResult = cleanJsonResponse(rawResult);
 
@@ -645,7 +656,19 @@ Return ONLY valid, closed JSON.
           }
 
           if (!anchorCoords) {
+            // If Explicit Location failed Nominatim geocoding due to spelling (e.g. "Nilashvaram"),
+            // check if any candidate result in parsedTask.results has coordinates near that locality first!
+            const firstCandidatePt =
+              isExplicitLoc && Array.isArray(parsedTask.results) && parsedTask.results.length > 0
+                ? safeExtractLatLng(
+                    parsedTask.results[0].lat_lng ||
+                      parsedTask.results[0].pinLatLng ||
+                      parsedTask.results[0].latLng
+                  )
+                : null;
+
             anchorCoords =
+              firstCandidatePt ||
               safeExtractLatLng(extractDeepValue(parsedResult, "anchorCoordinates")) ||
               safeExtractLatLng(parsedTask.viewportCenter || parsedTask.viewport_center_lat_lng) ||
               safeExtractLatLng(parsedTask.userLatLng || parsedTask.user_lat_lng);
@@ -764,11 +787,11 @@ Return ONLY valid, closed JSON.
         }
       }
 
-      // =========================================================================
+ // =========================================================================
       // AFTER STEP 2: SALVAGE PARTIAL/TRUNCATED GROQ JSON & AUTO-HYDRATE IDEAL STRUCTURE
       // Guarantees Admin Window NEVER shows "raw Text" and User Sidebar ALWAYS opens!
       // =========================================================================
-      if (isStep2 && compactMapsArray.length > 0) {
+      if (isStep2) {
         try {
           let parsedStep2 = null;
           let salvagedMatches = [];
@@ -777,6 +800,7 @@ Return ONLY valid, closed JSON.
             parsedStep2 = JSON.parse(safeResult);
             const rootObj = parsedStep2?.realWorldDiscovery || parsedStep2 || {};
             salvagedMatches =
+              rootObj?.evaluations ||
               rootObj?.topMatches ||
               rootObj?.matches ||
               rootObj?.realWorldResults ||
@@ -786,65 +810,54 @@ Return ONLY valid, closed JSON.
             console.warn(
               "🔧 Groq Step 2 JSON was truncated — salvaging completed objects and auto-hydrating remaining pins!"
             );
-            // Extract every complete `{ ... }` object block that Groq finished writing before truncation
             const objectBlocks =
-              rawResult.match(/\{[^{}]*"realWorldName"[^{}]*\}/g) ||
               rawResult.match(/\{[^{}]*"rank"\s*:\s*\d+[^{}]*\}/g) ||
+              rawResult.match(/\{[^{}]*"realWorldName"[^{}]*\}/g) ||
               [];
             objectBlocks.forEach((block) => {
               try {
                 salvagedMatches.push(JSON.parse(block));
-              } catch (e) { }
+              } catch (e) {}
             });
           }
 
-          // Merge salvaged AI evaluations with all 20 compactMapsArray items so NOT A SINGLE PIN IS LOST
-          // and the JSON is 100% valid and ideally structured for both Admin and User views!
           const hydratedMatches = compactMapsArray.map((item, idx) => {
             const rankNum = idx + 1;
             const aiMatch =
               salvagedMatches.find(
                 (m) =>
                   Number(m.rank) === rankNum ||
-                  String(m.realWorldName || m.name || "").toLowerCase() ===
-                  String(item.name || "").toLowerCase()
+                  (m.realWorldName &&
+                    String(m.realWorldName).toLowerCase() ===
+                      String(item.name || "").toLowerCase())
               ) || salvagedMatches[idx];
 
             const isRel =
               aiMatch?.isRelevant !== undefined
                 ? Boolean(
-                  aiMatch.isRelevant !== false &&
-                  String(aiMatch.isRelevant).toLowerCase() !== "false"
-                )
+                    aiMatch.isRelevant !== false &&
+                      String(aiMatch.isRelevant).toLowerCase() !== "false"
+                  )
                 : true;
 
             const isInside =
               aiMatch?.isStrictlyInsideLocation !== undefined
                 ? Boolean(
-                  aiMatch.isStrictlyInsideLocation !== false &&
-                  String(aiMatch.isStrictlyInsideLocation).toLowerCase() !== "false"
-                )
+                    aiMatch.isStrictlyInsideLocation !== false &&
+                      String(aiMatch.isStrictlyInsideLocation).toLowerCase() !== "false"
+                  )
                 : true;
 
             return {
               rank: rankNum,
-              realWorldName: aiMatch?.realWorldName || aiMatch?.name || item.name,
-              realWorldCategory:
-                aiMatch?.realWorldCategory || aiMatch?.category || item.category || "POI",
-              realWorldAddress:
-                aiMatch?.realWorldAddress || aiMatch?.address || item.address || "",
-              realWorldLatLng:
-                aiMatch?.realWorldLatLng ||
-                aiMatch?.latLng ||
-                aiMatch?.lat_lng ||
-                item.latLng ||
-                "",
+              realWorldName: item.name,
+              realWorldCategory: item.category || "POI",
+              realWorldAddress: item.address || "",
+              realWorldLatLng: item.latLng || "",
               distanceFromAnchorKm:
-                aiMatch?.distanceFromAnchorKm !== undefined
-                  ? String(aiMatch.distanceFromAnchorKm)
-                  : item.distKm !== null
-                    ? String(item.distKm)
-                    : "0",
+                item.distKm !== null && item.distKm !== undefined
+                  ? String(item.distKm)
+                  : "0",
               isRelevant: isRel,
               relevanceReason:
                 aiMatch?.relevanceReason ||
@@ -1374,23 +1387,18 @@ export async function runStep3FinalEvaluation({
 
     const selectedGuidelinesText = buildGuidelinesText(selectedGuidelines);
 
-    const verifiedUnhiddenStep2Json = JSON.stringify(
-      {
-        unhiddenRealWorldPinsCount: unhiddenAiPins.length,
-        evaluationModeSummary: selectedTaskData.evaluationMode,
-        unhiddenRealWorldLocations: unhiddenAiPins.map((p, idx) => ({
-          visibleRank: idx + 1,
-          name: p.realWorldName || p.name,
-          address: p.realWorldAddress || p.address,
-          category: p.category || p.realWorldCategory,
-          coordinates: p.realWorldLatLng || p.point,
-          isStrictlyInsideLocation: p.isStrictlyInsideLocation,
-          verificationNotes: p.verificationNotes || p.relevanceReason,
-        })),
-      },
-      null,
-      2
-    );
+  const verifiedUnhiddenStep2Json = JSON.stringify({
+      unhiddenRealWorldPinsCount: unhiddenAiPins.length,
+      evaluationModeSummary: selectedTaskData.evaluationMode,
+      unhiddenRealWorldLocations: unhiddenAiPins.slice(0, 15).map((p, idx) => ({
+        visibleRank: idx + 1,
+        name: p.realWorldName || p.name,
+        address: p.realWorldAddress || p.address,
+        category: p.category || p.realWorldCategory,
+        distKm: p.distanceFromAnchorKm,
+        isStrictlyInsideLocation: p.isStrictlyInsideLocation,
+      })),
+    });
 
     const prompt = `
 You are an AI map quality rating assistant executing STEP 3 (FINAL RELEVANCE EVALUATION).
