@@ -34,6 +34,35 @@ const deadGeminiKeys = new Set();     // Skips 401/403 keys for the rest of the 
 export const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // ==========================================
+// HELPER: VALIDATE JSON BEFORE ACCEPTING RESPONSE
+// Prevents broken JSON from ever reaching UserProAiWindow.jsx
+// ==========================================
+function extractAndValidateJson(rawText) {
+  if (!rawText || typeof rawText !== "string") {
+    throw new Error("Model returned empty text.");
+  }
+
+  let cleaned = rawText
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .replace(/```json/gi, "")
+    .replace(/```/gi, "")
+    .replace(/,\s*([}\]])/g, "$1")
+    .trim();
+
+  const start = cleaned.indexOf("{");
+  const end = cleaned.lastIndexOf("}");
+  if (start === -1 || end === -1 || end <= start) {
+    throw new Error("No JSON object found in model response.");
+  }
+
+  cleaned = cleaned.substring(start, end + 1);
+
+  // Throws SyntaxError if malformed so the load balancer automatically fails over
+  JSON.parse(cleaned);
+  return cleaned;
+}
+
+// ==========================================
 // 2. GROQ API HANDLER (PRIMARY FOR STEP 1 & STEP 2)
 // ==========================================
 const callGroq = async (prompt) => {
@@ -79,7 +108,6 @@ const callGroq = async (prompt) => {
     } catch (error) {
       lastGroqError = error;
       console.warn(`⚠️ Groq Key ${keyIndex + 1} failed (${error.status || error.message}).`);
-      // 413 applies to all free Groq keys equally — fail over immediately
       if (error.status === 413) {
         throw error;
       }
@@ -91,17 +119,17 @@ const callGroq = async (prompt) => {
 };
 
 // ==========================================
-// 3. OPENROUTER HANDLER (PRIMARY FOR STEP 3 / BACKUP FOR STEP 1 & 2)
+// 3. OPENROUTER HANDLER (FAST MODELS FIRST + RESPONSE HEALING + JSON VALIDATION)
 // ==========================================
 const callOpenRouter = async (prompt) => {
   const openRouterModels = (
     import.meta.env.VITE_OPENROUTER_MODELS ||
     [
-      "nvidia/nemotron-3-ultra-550b-a55b:free",
-      "nvidia/nemotron-3.5-super-vl:free",
-      "baidu/ernie-5.5-flash-preview:free",
-      "google/gemma-4-31b-it:free",
-      "google/gemma-4-26b-a4b-it:free",
+      "nvidia/nemotron-3.5-super-vl:free",       // Fast (~80 tok/s), 100% uptime, clean JSON
+      "baidu/ernie-5.5-flash-preview:free",      // Very fast (~100-200 tok/s), 1M context
+      "google/gemma-4-31b-it:free",              // Fast dense 31B, strong Malayalam/Hindi
+      "nvidia/nemotron-3-ultra-550b-a55b:free",  // Deep reasoning backup (slower)
+      "google/gemma-4-26b-a4b-it:free",          // Final fast fallback
     ].join(",")
   )
     .split(",")
@@ -127,21 +155,40 @@ const callOpenRouter = async (prompt) => {
           `🌐 [OpenRouter ${mIdx + 1}/${openRouterModels.length}] Trying ${model} | Key ${keyIndex + 1}/${totalKeys}`
         );
 
-        const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${key}`,
-            "Content-Type": "application/json",
-            "HTTP-Referer": typeof window !== "undefined" ? window.location.origin : "http://localhost",
-            "X-Title": "Rater Pro Workspace",
-          },
-          body: JSON.stringify({
-            model,
-            messages: [{ role: "user", content: prompt }],
-            temperature: 0.1,
-            max_tokens: 8192,
-          }),
-        });
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 35000); // 35s max per model so UI never hangs
+
+        let response;
+        try {
+          response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+            method: "POST",
+            signal: controller.signal,
+            headers: {
+              Authorization: `Bearer ${key}`,
+              "Content-Type": "application/json",
+              "HTTP-Referer": typeof window !== "undefined" ? window.location.origin : "http://localhost",
+              "X-Title": "Rater Pro Workspace",
+            },
+            body: JSON.stringify({
+              model,
+              messages: [
+                {
+                  role: "system",
+                  content:
+                    "You are a strict JSON generator. Return ONLY one valid RFC 8259 JSON object with no markdown, no comments, and properly escaped quotes inside all string values.",
+                },
+                { role: "user", content: prompt },
+              ],
+              temperature: 0.1,
+              max_tokens: 6144,
+              response_format: { type: "json_object" },
+              plugins: [{ id: "response-healing" }],
+              reasoning: { effort: "low", exclude: true },
+            }),
+          });
+        } finally {
+          clearTimeout(timeoutId);
+        }
 
         if (!response.ok) {
           const errText = await response.text();
@@ -151,26 +198,44 @@ const callOpenRouter = async (prompt) => {
         }
 
         const data = await response.json();
-        const content = data?.choices?.[0]?.message?.content;
+        const choice = data?.choices?.[0];
+        const content = choice?.message?.content;
 
-        if (!content || !content.trim()) {
-          throw new Error(`OpenRouter (${model}) returned empty content.`);
+        if (choice?.finish_reason === "length") {
+          throw new Error(`OpenRouter (${model}) truncated response (finish_reason: length).`);
         }
 
+        // Validate JSON syntax before accepting; broken JSON automatically moves to next model!
+        const validJson = extractAndValidateJson(content);
+
         currentOpenRouterClientIndex = (keyIndex + 1) % totalKeys;
-        console.log(`✅ SUCCESS: OpenRouter (${model}) | Key ${keyIndex + 1}`);
-        return content;
+        console.log(`✅ SUCCESS (Valid JSON): OpenRouter (${model}) | Key ${keyIndex + 1}`);
+        return validJson;
       } catch (error) {
         lastOpenRouterError = error;
         const status = error?.status ?? null;
+        const isTimeout = error?.name === "AbortError";
+        const isBadJson =
+          error instanceof SyntaxError ||
+          String(error?.message || "").includes("JSON") ||
+          String(error?.message || "").includes("truncated");
+
         console.warn(
-          `⚠️ OpenRouter (${model}) Key ${keyIndex + 1} failed (${status || error.message}).`
+          `⚠️ OpenRouter (${model}) Key ${keyIndex + 1} failed (${isTimeout ? "35s Timeout" : status || error.message}).`
         );
 
         if (status === 401 || status === 403) {
           deadOpenRouterKeys.add(keyIndex);
-        } else if (status === 404 || status === 400 || status === 502 || status === 503) {
-          break; // Model unavailable — jump straight to next OpenRouter model
+        } else if (
+          isTimeout ||
+          isBadJson ||
+          status === 404 ||
+          status === 400 ||
+          status === 502 ||
+          status === 503
+        ) {
+          // Slow/broken/unavailable model — move straight to the next model
+          break;
         } else if (status === 429) {
           await delay(800);
         }
@@ -222,7 +287,9 @@ const callGeminiCascade = async (prompt) => {
         );
 
         const ai = getGeminiClient(keyIndex);
-        const apiConfig = {};
+        const apiConfig = {
+          responseMimeType: "application/json",
+        };
 
         if (import.meta.env.VITE_ENABLE_GEMINI_SEARCH === "true") {
           apiConfig.tools = [{ googleSearch: {} }];
@@ -301,7 +368,6 @@ export const executeWithAutoHealing = async (prompt) => {
   );
   console.log("==============================================");
 
-  // Build strict provider order based on step
   const providerOrder = isFinalStep
     ? [
         { name: "OpenRouter", enabled: openRouterApiKeys.length > 0, fn: callOpenRouter },

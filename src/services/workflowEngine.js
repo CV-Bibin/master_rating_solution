@@ -15,9 +15,9 @@ function cleanJsonResponse(rawText) {
 
   try {
     let cleanedText = rawText
+      .replace(/<think>[\s\S]*?<\/think>/gi, "")
       .replace(/```json/gi, "")
       .replace(/```/gi, "")
-      .replace(/"\s+[A-Za-z0-9_]+\s*(\}|\]|,)/g, '"$1')
       .replace(/,\s*([}\]])/g, "$1")
       .trim();
 
@@ -150,11 +150,31 @@ export function calculateDistance(lat1, lon1, lat2, lon2) {
   const a =
     Math.sin(dLat / 2) * Math.sin(dLat / 2) +
     Math.cos((lat1 * Math.PI) / 180) *
-    Math.cos((lat2 * Math.PI) / 180) *
-    Math.sin(dLon / 2) *
-    Math.sin(dLon / 2);
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLon / 2) *
+      Math.sin(dLon / 2);
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   return R * c;
+}
+
+// ==========================================
+// HELPER: SHORTEST DISTANCE FROM POINT TO VIEWPORT WALL/CORNER (KM)
+// ==========================================
+export function getDistanceToViewportEdgeKm(lat, lng, viewportBounds) {
+  if (!viewportBounds || viewportBounds.length !== 2 || !viewportBounds[0] || !viewportBounds[1]) {
+    return null;
+  }
+  const minLat = Math.min(viewportBounds[0][0], viewportBounds[1][0]);
+  const maxLat = Math.max(viewportBounds[0][0], viewportBounds[1][0]);
+  const minLng = Math.min(viewportBounds[0][1], viewportBounds[1][1]);
+  const maxLng = Math.max(viewportBounds[0][1], viewportBounds[1][1]);
+
+  if (lat >= minLat && lat <= maxLat && lng >= minLng && lng <= maxLng) {
+    return 0; // Strictly inside the viewport rectangle
+  }
+  const clampedLat = Math.max(minLat, Math.min(lat, maxLat));
+  const clampedLng = Math.max(minLng, Math.min(lng, maxLng));
+  return calculateDistance(lat, lng, clampedLat, clampedLng);
 }
 
 // ==========================================
@@ -236,11 +256,11 @@ function compactLiveMapsForPrompt(placesList = [], anchorCoords = null) {
   return placesList.slice(0, 20).map((p, idx) => {
     const pt = safeExtractLatLng(
       p.realWorldLatLng ||
-      p.lat_lng ||
-      p.latLng ||
-      p.coordinates ||
-      p.location ||
-      p.geometry?.location
+        p.lat_lng ||
+        p.latLng ||
+        p.coordinates ||
+        p.location ||
+        p.geometry?.location
     );
     const latLngStr = pt
       ? `${pt[0]}, ${pt[1]}`
@@ -260,7 +280,7 @@ function compactLiveMapsForPrompt(placesList = [], anchorCoords = null) {
         (Array.isArray(p.types) ? p.types[0] : "POI"),
       address:
         p.realWorldAddress || p.address || p.formatted_address || p.vicinity || "",
-     latLng: latLngStr,
+      latLng: latLngStr,
       distKm,
       status: p.businessStatus || p.business_status || p.status || "OPERATIONAL",
     };
@@ -268,7 +288,7 @@ function compactLiveMapsForPrompt(placesList = [], anchorCoords = null) {
 }
 
 // ==========================================
-// EXACT REPLICA OF DistanceDemotionZones.jsx CIRCLE MATH
+// EXACT REPLICA OF DistanceDemotionZones.jsx CIRCLE & WALL-BUFFER MATH
 // ==========================================
 export function computeExactMapCircles({
   unhiddenAiPins = [],
@@ -291,24 +311,14 @@ export function computeExactMapCircles({
   const isFreshOutside =
     viewportStatusStr.includes("FRESH") && viewportStatusStr.includes("OUTSIDE") && viewportBounds;
 
-  let minLat = null,
-    maxLat = null,
-    minLng = null,
-    maxLng = null,
-    vpCenter = null;
-
-  if (viewportBounds && viewportBounds.length === 2 && viewportBounds[0] && viewportBounds[1]) {
-    minLat = Math.min(viewportBounds[0][0], viewportBounds[1][0]);
-    maxLat = Math.max(viewportBounds[0][0], viewportBounds[1][0]);
-    minLng = Math.min(viewportBounds[0][1], viewportBounds[1][1]);
-    maxLng = Math.max(viewportBounds[0][1], viewportBounds[1][1]);
-    vpCenter = [(minLat + maxLat) / 2, (minLng + maxLng) / 2];
-  }
+  const hasValidBounds =
+    viewportBounds && viewportBounds.length === 2 && viewportBounds[0] && viewportBounds[1];
 
   let hasInsideViewportResults = false;
   let hasStrictlyInsideLocalityResults = false;
   const distancesMeters = [];
-  const outsideViewportDistancesMeters = [];
+  const outsideViewportWallMeters = [];
+  const allWallDistancesMeters = [];
 
   unhiddenAiPins.forEach((pin) => {
     const pt = safeExtractLatLng(
@@ -324,28 +334,33 @@ export function computeExactMapCircles({
     const distFromAnchorM = calculateDistance(anchorLat, anchorLng, pt[0], pt[1]) * 1000;
     distancesMeters.push(distFromAnchorM);
 
-    if (minLat !== null) {
-      const isInBox = pt[0] >= minLat && pt[0] <= maxLat && pt[1] >= minLng && pt[1] <= maxLng;
-      if (isInBox) {
+    if (hasValidBounds) {
+      // Measure strictly from the outer wall/corners of the viewport rectangle (exact match with DistanceDemotionZones.jsx)
+      const wallDistKm = getDistanceToViewportEdgeKm(pt[0], pt[1], viewportBounds);
+      const wallDistM = wallDistKm !== null ? wallDistKm * 1000 : distFromAnchorM;
+
+      allWallDistancesMeters.push(wallDistM);
+
+      if (wallDistM === 0) {
         hasInsideViewportResults = true;
-      } else if (vpCenter) {
-        outsideViewportDistancesMeters.push(
-          calculateDistance(vpCenter[0], vpCenter[1], pt[0], pt[1]) * 1000
-        );
+      } else {
+        outsideViewportWallMeters.push(wallDistM);
       }
     }
   });
 
   distancesMeters.sort((a, b) => a - b);
-  outsideViewportDistancesMeters.sort((a, b) => a - b);
+  outsideViewportWallMeters.sort((a, b) => a - b);
+  allWallDistancesMeters.sort((a, b) => a - b);
 
-  // SCENARIO 4: FRESH VIEWPORT, USER OUTSIDE
-  if (isFreshOutside && vpCenter) {
+  // SCENARIO 4: FRESH VIEWPORT, USER OUTSIDE (WALL-TO-WALL BUFFER MATH)
+  if (isFreshOutside && hasValidBounds) {
     if (hasInsideViewportResults) {
       const r2 =
-        outsideViewportDistancesMeters.length > 0 ? outsideViewportDistancesMeters[0] * 1.1 : 2000;
-      const nextR3 = outsideViewportDistancesMeters.find((d) => d > r2);
+        outsideViewportWallMeters.length > 0 ? outsideViewportWallMeters[0] * 1.1 : 2000;
+      const nextR3 = outsideViewportWallMeters.find((d) => d > r2);
       const r3 = nextR3 ? nextR3 * 1.1 : r2 * 1.5;
+
       return {
         mode: "FRESH_OUTSIDE_WITH_INSIDE_PINS",
         r1Km: 0,
@@ -353,15 +368,16 @@ export function computeExactMapCircles({
         r3Km: +(r3 / 1000).toFixed(2),
         hasInsideViewportResults: true,
         hasStrictlyInsideLocalityResults,
-        sortedDistancesKm: distancesMeters.map((m) => +(m / 1000).toFixed(2)),
+        sortedDistancesKm: allWallDistancesMeters.map((m) => +(m / 1000).toFixed(2)),
       };
     } else {
       const r1 =
-        outsideViewportDistancesMeters.length > 0 ? outsideViewportDistancesMeters[0] * 1.1 : 2000;
-      const nextR2 = outsideViewportDistancesMeters.find((d) => d > r1);
+        outsideViewportWallMeters.length > 0 ? outsideViewportWallMeters[0] * 1.1 : 2000;
+      const nextR2 = outsideViewportWallMeters.find((d) => d > r1);
       const r2 = nextR2 ? nextR2 * 1.1 : r1 * 1.5;
-      const nextR3 = outsideViewportDistancesMeters.find((d) => d > r2);
+      const nextR3 = outsideViewportWallMeters.find((d) => d > r2);
       const r3 = nextR3 ? nextR3 * 1.1 : r2 * 1.5;
+
       return {
         mode: "FRESH_OUTSIDE_NO_INSIDE_PINS",
         r1Km: +(r1 / 1000).toFixed(2),
@@ -369,12 +385,12 @@ export function computeExactMapCircles({
         r3Km: +(r3 / 1000).toFixed(2),
         hasInsideViewportResults: false,
         hasStrictlyInsideLocalityResults,
-        sortedDistancesKm: outsideViewportDistancesMeters.map((m) => +(m / 1000).toFixed(2)),
+        sortedDistancesKm: outsideViewportWallMeters.map((m) => +(m / 1000).toFixed(2)),
       };
     }
   }
 
-  // SCENARIO 2 & 3: RADIAL CIRCLES FROM ANCHOR
+  // SCENARIO 2 & 3: RADIAL CIRCLES FROM ANCHOR (USER LOCATION)
   if (distancesMeters.length === 0) {
     return {
       mode: "RADIAL_DEFAULT",
@@ -539,11 +555,11 @@ SYSTEM RULES:
 - Perform ONLY the current workflow step.
 - USER PHYSICAL POSITION OVERRIDE: The user is definitively ${userPhysicalStatus}. Base your logic on this exact physical status using strict rectangle bounding box math.
 - EXPLICIT LOCATION & SECTION 10.7.6 / 10.7.7 OVERRIDE (CRITICAL):
-  * If the query contains an explicit city, town, village, district, or locality name (e.g., "Surat", "Kottayam, Kerala", "Vengara", "മലപ്പുറം വേങ്ങര ഗേൾസ് സ്കൂൾ"), set \`locationIntent: "Explicit Location"\`, \`viewportStatus: "EXPLICIT_LOCATION"\`, and set \`boundaryHighlight\` to the clean English name of that specific town/locality.
-  * If the query contains a specific neighborhood, market area, or commercial zone inside a city (e.g., "Benachiti, Durgapur" or "Koramangala, Bangalore"), set \`boundaryHighlight\` to that specific neighborhood (e.g., "Benachiti, Durgapur") rather than just the outer city name!
-   - Estimate the true geographic coordinates of that specific neighborhood for \`anchorCoordinates\`.
-  * NEVER copy \`viewport_center_lat_lng\` or \`user_lat_lng\` into \`anchorCoordinates\` when an Explicit Location is present! Estimate the true coordinates of that named locality.
-  * SECTION 10.7.7 TRAP (CATEGORY + LOCATION WORDING):
+  - If the query contains an explicit city, town, village, district, or locality name (e.g., "Surat", "Kottayam, Kerala", "Vengara", "മലപ്പുറം വേങ്ങര ഗേൾസ് സ്കൂൾ"), set \`locationIntent: "Explicit Location"\`, \`viewportStatus: "EXPLICIT_LOCATION"\`, and set \`boundaryHighlight\` to the clean English name of that specific town/locality.
+  - If the query contains a specific neighborhood, market area, or commercial zone inside a city (e.g., "Benachiti, Durgapur" or "Koramangala, Bangalore"), set \`boundaryHighlight\` to that specific neighborhood (e.g., "Benachiti, Durgapur") rather than just the outer city name!
+  - Estimate the true geographic coordinates of that specific neighborhood for \`anchorCoordinates\`.
+  - NEVER copy \`viewport_center_lat_lng\` or \`user_lat_lng\` into \`anchorCoordinates\` when an Explicit Location is present! Estimate the true coordinates of that named locality.
+  - SECTION 10.7.7 TRAP (CATEGORY + LOCATION WORDING):
     - Compare query wording carefully: e.g. \`[hotel kilkenny]\` (exact name of a specific prominent hotel "Hotel Kilkenny" -> \`isNavigational: true\` for that exact hotel, while other hotels in Kilkenny are \`Excellent\`) vs. \`[Kilkenny hotel]\` or \`[Malappuram Vengara Girls School]\` (generic category + location where no single entity matches the exact wording -> classify \`queryType\` as \`"Type C: Category Query"\` and set \`isNavigational: false\`).
     - LOCAL BUSINESS NAMED AFTER A PLACE (KERALA / INDIA TRAP): In Malayalam/India, "ഹോട്ടൽ" (Hotel) often means a local restaurant (e.g. "ഷാർജ ഹോട്ടൽ" / "Sharjah Hotel" or "Bombay Hotel" located right inside the user's Kerala viewport!). Check the candidate results in \`SELECTED STRUCTURED TASK INPUTS\`: if a candidate right inside/near the user's local Kerala viewport has the exact name of the query (e.g. "ഷാർജ ഹോട്ടൽ" in Sulthan Bathery, Kerala), note in \`userIntent\` that the query can either refer to the local restaurant named "Sharjah Hotel" near the user/viewport OR hotels in Sharjah, UAE!
 - SHORT / ACRONYM QUERIES (e.g., "Map", "MBP", "ATM"): Do NOT classify as "No Maps Intent" if local businesses/POIs with that name/acronym exist.
@@ -551,7 +567,7 @@ SYSTEM RULES:
   - Use standard, official English spellings for Indian/Kerala towns (e.g., "Nileshwaram" not "Nilashvaram", "Kasaragod", "Kozhikode") and include the district in \`boundaryHighlight\` (e.g., "Nileshwaram, Kasaragod").
   - Keep \`sanitizedQuery\` short and Google-Maps-friendly: strip micro-directions like "near Convent Junction" or "opposite hospital" (e.g., use "Speed Post Office Nileshwaram" instead of "Speed Post near Convent Junction, Perola, Nilashvaram").
   - Always provide a broad standard English category in \`"englishCategoryFallback"\` (e.g., "Post Office" for "Speed Post", "Liquor Store" for "Beverage Stores", "Restaurant" for "ഊണുകൾ").
-  
+
 CURRENT WORKFLOW STEP:
 ${step.name || "Step 1: Query Intent"}
 
@@ -571,12 +587,12 @@ CRITICAL RULES FOR STEP 2:
 1. Evaluate ALL ${compactMapsArray.length} places from LIVE GOOGLE MAPS API RESULTS below.
 2. DO NOT re-type names, categories, addresses, or coordinates (our system merges them automatically by \`rank\`).
 3. STRICT RELEVANCE FILTERING (Set \`"isRelevant": false\` when):
-   - Wrong chain or brand (e.g., query asks for a specific brand, result is a different brand).
-   - Wrong category or cuisine/service sub-type (e.g., "Vehicle Repair" for "CNG Station", "North Indian Restaurant" for "Eastern Indian Meals", "ATM" when user explicitly asked for a "Bank Branch").
-   - Does not satisfy Step 1's \`userIntent\`. (Exception: if a place is the EXACT requested business in the requested locality and has \`status: "CLOSED_PERMANENTLY"\`, keep \`"isRelevant": true\` and note "PERMANENTLY CLOSED exact match" in \`verificationNotes\`.)
+  - Wrong chain or brand (e.g., query asks for a specific brand, result is a different brand).
+  - Wrong category or cuisine/service sub-type (e.g., "Vehicle Repair" for "CNG Station", "North Indian Restaurant" for "Eastern Indian Meals", "ATM" when user explicitly asked for a "Bank Branch").
+  - Does not satisfy Step 1's \`userIntent\`. (Exception: if a place is the EXACT requested business in the requested locality and has \`status: "CLOSED_PERMANENTLY"\`, keep \`"isRelevant": true\` and note "PERMANENTLY CLOSED exact match" in \`verificationNotes\`.)
 4. LOCATION BOUNDARY CHECK (\`isStrictlyInsideLocation\`):
-   - If Step 1 has an Explicit Location (e.g., "Nileshwaram"), set \`"isStrictlyInsideLocation": true\` ONLY if the place's address is inside that requested town/locality; set \`false\` if it is in a different town.
-   - If Step 1 has NO Explicit Location modifier, set \`"isStrictlyInsideLocation": true\` for all places.
+  - If Step 1 has an Explicit Location (e.g., "Nileshwaram"), set \`"isStrictlyInsideLocation": true\` ONLY if the place's address is inside that requested town/locality; set \`false\` if it is in a different town.
+  - If Step 1 has NO Explicit Location modifier, set \`"isStrictlyInsideLocation": true\` for all places.
 5. Return ONLY valid, closed JSON in this exact minimalist format:
 {
   "realWorldDiscovery": {
@@ -602,6 +618,7 @@ ${liveMapsContext}
 TASK:
 Return ONLY valid, closed JSON evaluating every rank from 1 to ${compactMapsArray.length}.
 `;
+
       const rawResult = await executeWithAutoHealing(prompt);
       let safeResult = cleanJsonResponse(rawResult);
 
@@ -614,22 +631,21 @@ Return ONLY valid, closed JSON evaluating every rank from 1 to ${compactMapsArra
 
           const cityName =
             extractDeepValue(parsedResult, "boundaryHighlight") ||
-            extractDeepValue(parsedResult, "explicitLocationModifier") ||
-            extractDeepValue(parsedResult, "expectedUserResultOrigin");
+            extractDeepValue(parsedResult, "explicitLocationModifier");
 
           const vStatus = String(
             extractDeepValue(parsedResult, "viewportStatus") ||
-            extractDeepValue(parsedResult, "locationIntent") ||
-            ""
+              extractDeepValue(parsedResult, "locationIntent") ||
+              ""
           ).toUpperCase();
 
           const isExplicitLoc =
             vStatus.includes("EXPLICIT") ||
             Boolean(
               cityName &&
-              typeof cityName === "string" &&
-              cityName.trim().toLowerCase() !== "null" &&
-              cityName.trim().toLowerCase() !== "none"
+                typeof cityName === "string" &&
+                cityName.trim().toLowerCase() !== "null" &&
+                cityName.trim().toLowerCase() !== "none"
             );
 
           if (isExplicitLoc && cityName) {
@@ -645,22 +661,38 @@ Return ONLY valid, closed JSON evaluating every rank from 1 to ${compactMapsArra
           }
 
           if (!anchorCoords) {
-            // If Explicit Location failed Nominatim geocoding due to spelling (e.g. "Nilashvaram"),
-            // check if any candidate result in parsedTask.results has coordinates near that locality first!
-            const firstCandidatePt =
-              isExplicitLoc && Array.isArray(parsedTask.results) && parsedTask.results.length > 0
-                ? safeExtractLatLng(
-                  parsedTask.results[0].lat_lng ||
-                  parsedTask.results[0].pinLatLng ||
-                  parsedTask.results[0].latLng
-                )
-                : null;
+            const userPtStep1 = safeExtractLatLng(parsedTask.userLatLng || parsedTask.user_lat_lng);
+            const vpCenterStep1 = safeExtractLatLng(
+              parsedTask.viewportCenter || parsedTask.viewport_center_lat_lng
+            );
 
-            anchorCoords =
-              firstCandidatePt ||
-              safeExtractLatLng(extractDeepValue(parsedResult, "anchorCoordinates")) ||
-              safeExtractLatLng(parsedTask.viewportCenter || parsedTask.viewport_center_lat_lng) ||
-              safeExtractLatLng(parsedTask.userLatLng || parsedTask.user_lat_lng);
+            if (isExplicitLoc) {
+              const firstCandidatePt =
+                Array.isArray(parsedTask.results) && parsedTask.results.length > 0
+                  ? safeExtractLatLng(
+                      parsedTask.results[0].lat_lng ||
+                        parsedTask.results[0].pinLatLng ||
+                        parsedTask.results[0].latLng
+                    )
+                  : null;
+
+              anchorCoords =
+                safeExtractLatLng(extractDeepValue(parsedResult, "anchorCoordinates")) ||
+                firstCandidatePt ||
+                vpCenterStep1 ||
+                userPtStep1;
+            } else if (vStatus.includes("FRESH") && vStatus.includes("OUTSIDE")) {
+              anchorCoords =
+                vpCenterStep1 ||
+                safeExtractLatLng(extractDeepValue(parsedResult, "anchorCoordinates")) ||
+                userPtStep1;
+            } else {
+              // FRESH_INSIDE, STALE, PROXIMITY, USER_OVERRIDE -> lock to User Location!
+              anchorCoords =
+                userPtStep1 ||
+                safeExtractLatLng(extractDeepValue(parsedResult, "anchorCoordinates")) ||
+                vpCenterStep1;
+            }
 
             if (anchorCoords) {
               safeResult = updateStep1AnchorCoordsInJson(safeResult, anchorCoords);
@@ -671,9 +703,9 @@ Return ONLY valid, closed JSON evaluating every rank from 1 to ${compactMapsArra
           const rawSq = extractDeepValue(parsedResult, "sanitizedQuery");
           const sq =
             rawSq &&
-              String(rawSq).toLowerCase() !== "none" &&
-              String(rawSq).toLowerCase() !== "null" &&
-              String(rawSq).toLowerCase() !== "n/a"
+            String(rawSq).toLowerCase() !== "none" &&
+            String(rawSq).toLowerCase() !== "null" &&
+            String(rawSq).toLowerCase() !== "n/a"
               ? rawSq
               : parsedTask.query;
           const fbCat = extractDeepValue(parsedResult, "englishCategoryFallback");
@@ -745,10 +777,10 @@ Return ONLY valid, closed JSON evaluating every rank from 1 to ${compactMapsArra
             if (isExplicitLoc && Array.isArray(liveMapsData) && liveMapsData.length > 0) {
               const firstPt = safeExtractLatLng(
                 liveMapsData[0].realWorldLatLng ||
-                liveMapsData[0].lat_lng ||
-                liveMapsData[0].coordinates ||
-                liveMapsData[0].location ||
-                liveMapsData[0]
+                  liveMapsData[0].lat_lng ||
+                  liveMapsData[0].coordinates ||
+                  liveMapsData[0].location ||
+                  liveMapsData[0]
               );
               if (firstPt && anchorCoords) {
                 const distFromOldAnchor = calculateDistance(
@@ -806,7 +838,7 @@ Return ONLY valid, closed JSON evaluating every rank from 1 to ${compactMapsArra
             objectBlocks.forEach((block) => {
               try {
                 salvagedMatches.push(JSON.parse(block));
-              } catch (e) { }
+              } catch (e) {}
             });
           }
 
@@ -818,23 +850,23 @@ Return ONLY valid, closed JSON evaluating every rank from 1 to ${compactMapsArra
                   Number(m.rank) === rankNum ||
                   (m.realWorldName &&
                     String(m.realWorldName).toLowerCase() ===
-                    String(item.name || "").toLowerCase())
+                      String(item.name || "").toLowerCase())
               ) || salvagedMatches[idx];
 
             const isRel =
               aiMatch?.isRelevant !== undefined
                 ? Boolean(
-                  aiMatch.isRelevant !== false &&
-                  String(aiMatch.isRelevant).toLowerCase() !== "false"
-                )
+                    aiMatch.isRelevant !== false &&
+                      String(aiMatch.isRelevant).toLowerCase() !== "false"
+                  )
                 : true;
 
             const isInside =
               aiMatch?.isStrictlyInsideLocation !== undefined
                 ? Boolean(
-                  aiMatch.isStrictlyInsideLocation !== false &&
-                  String(aiMatch.isStrictlyInsideLocation).toLowerCase() !== "false"
-                )
+                    aiMatch.isStrictlyInsideLocation !== false &&
+                      String(aiMatch.isStrictlyInsideLocation).toLowerCase() !== "false"
+                  )
                 : true;
 
             return {
@@ -854,7 +886,7 @@ Return ONLY valid, closed JSON evaluating every rank from 1 to ${compactMapsArra
                   ? `Matches query intent for "${parsedTask.query}".`
                   : `Auto-hidden: does not match primary intent for "${parsedTask.query}".`),
               isStrictlyInsideLocation: isInside,
-             businessStatus: item.status || "OPERATIONAL",
+              businessStatus: item.status || "OPERATIONAL",
               verificationNotes:
                 item.status === "CLOSED_PERMANENTLY"
                   ? `⚠️ PERMANENTLY CLOSED on Google Maps. ${aiMatch?.verificationNotes || ""}`.trim()
@@ -904,6 +936,7 @@ Return ONLY valid, closed JSON evaluating every rank from 1 to ${compactMapsArra
 
       await delay(1500);
     }
+
     if (hasPendingStep3) {
       const pausedState = {
         parsedData: parsedTask,
@@ -936,26 +969,6 @@ Return ONLY valid, closed JSON evaluating every rank from 1 to ${compactMapsArra
     if (onStepComplete) onStepComplete(errorState);
     return errorState;
   }
-}
-
-// ==========================================
-// HELPER: SHORTEST DISTANCE FROM POINT TO VIEWPORT WALL/CORNER (KM)
-// ==========================================
-export function getDistanceToViewportEdgeKm(lat, lng, viewportBounds) {
-  if (!viewportBounds || viewportBounds.length !== 2 || !viewportBounds[0] || !viewportBounds[1]) {
-    return null;
-  }
-  const minLat = Math.min(viewportBounds[0][0], viewportBounds[1][0]);
-  const maxLat = Math.max(viewportBounds[0][0], viewportBounds[1][0]);
-  const minLng = Math.min(viewportBounds[0][1], viewportBounds[1][1]);
-  const maxLng = Math.max(viewportBounds[0][1], viewportBounds[1][1]);
-
-  if (lat >= minLat && lat <= maxLat && lng >= minLng && lng <= maxLng) {
-    return 0; // Strictly inside the viewport rectangle
-  }
-  const clampedLat = Math.max(minLat, Math.min(lat, maxLat));
-  const clampedLng = Math.max(minLng, Math.min(lng, maxLng));
-  return calculateDistance(lat, lng, clampedLat, clampedLng);
 }
 
 // ==========================================
@@ -999,11 +1012,6 @@ export async function runStep3FinalEvaluation({
     const effectiveBounds = viewportBounds || taskBounds;
 
     const step1Json = JSON.parse(cleanJsonResponse(previousSteps[0].result));
-    let anchorCoords = safeExtractLatLng(
-      extractDeepValue(step1Json, "anchorCoordinates") ||
-      parsedTask.viewportCenter ||
-      parsedTask.userLatLng
-    );
 
     const viewportStatusStr = String(
       extractDeepValue(step1Json, "viewportStatus") || ""
@@ -1037,6 +1045,26 @@ export async function runStep3FinalEvaluation({
       viewportStatusStr.includes("EXPLICIT") ||
       (locationModTypeStr && locationModTypeStr !== "NULL" && locationModTypeStr !== "NONE") ||
       Boolean(explicitLocalityName && String(explicitLocalityName).toLowerCase() !== "null");
+
+    const userPtForStep3 = safeExtractLatLng(parsedTask.userLatLng || parsedTask.user_lat_lng);
+    const vpCenterForStep3 = safeExtractLatLng(
+      parsedTask.viewportCenter || parsedTask.viewport_center_lat_lng
+    );
+
+    const isRadialUserMode =
+      !isExplicit &&
+      (viewportStatusStr.includes("STALE") ||
+        viewportStatusStr.includes("USER_OVERRIDE") ||
+        locationIntentStr.includes("PROXIMITY") ||
+        (viewportStatusStr.includes("FRESH") && viewportStatusStr.includes("INSIDE")));
+
+    let anchorCoords = isRadialUserMode
+      ? userPtForStep3 ||
+        safeExtractLatLng(extractDeepValue(step1Json, "anchorCoordinates")) ||
+        vpCenterForStep3
+      : safeExtractLatLng(extractDeepValue(step1Json, "anchorCoordinates")) ||
+        vpCenterForStep3 ||
+        userPtForStep3;
 
     const insideLocalityPins = unhiddenAiPins.filter(
       (p) =>
@@ -1198,7 +1226,7 @@ export async function runStep3FinalEvaluation({
               mandatory_location_modifier_rule: insideRule,
             };
           } else {
-          return {
+            return {
               ...baseCandidate,
               distance_from_requested_locality_center_km: distKm,
               location_modifier_check: `CHECK IF INSIDE OR OUTSIDE "${explicitLocalityName}"`,
@@ -1256,7 +1284,7 @@ export async function runStep3FinalEvaluation({
 
         const r1Tolerance = Math.max(0.35, circleData.r1Km * 0.15);
         const r2Tolerance = Math.max(0.45, circleData.r2Km * 0.15);
-        const r3Tolerance = Math.max(0.60, circleData.r3Km * 0.15);
+        const r3Tolerance = Math.max(0.6, circleData.r3Km * 0.15);
 
         if (circleData.mode === "FRESH_OUTSIDE_WITH_INSIDE_PINS") {
           if (isInsideViewportBox) {
@@ -1326,10 +1354,11 @@ export async function runStep3FinalEvaluation({
             if (distToInnerYellow <= distToOuterLimit && distToInnerYellow <= r3Tolerance) {
               borderlineGuidance = `BORDERLINE ACCEPTABLE / GOOD: Candidate (${effectiveDistKm} km) is only ${distToInnerYellow} km past the Yellow r2 boundary (${circleData.r2Km} km). Primary rating: Acceptable (Distance/Prominence Issue), Alternative rating: Good (Distance/Prominence Issue).`;
             } else if (distToOuterLimit < distToInnerYellow && distToOuterLimit <= r3Tolerance) {
-              borderlineGuidance = `BORDERLINE ACCEPTABLE / BAD: Candidate (${effectiveDistKm} km) is only ${distToOuterLimit} km inside the outer boundary of Orange r3 (${circleData.r3Km} km). Primary rating: Acceptable (Distance/Prominence Issue), Alternative rating: ${isFreshInsideUserInside && isInsideViewportBox
-                ? "Acceptable (Protected by Fresh Viewport Floor — cannot be Bad for distance)"
-                : "Bad (Distance/Prominence Issue)"
-                }.`;
+              borderlineGuidance = `BORDERLINE ACCEPTABLE / BAD: Candidate (${effectiveDistKm} km) is only ${distToOuterLimit} km inside the outer boundary of Orange r3 (${circleData.r3Km} km). Primary rating: Acceptable (Distance/Prominence Issue), Alternative rating: ${
+                isFreshInsideUserInside && isInsideViewportBox
+                  ? "Acceptable (Protected by Fresh Viewport Floor — cannot be Bad for distance)"
+                  : "Bad (Distance/Prominence Issue)"
+              }.`;
             }
           } else {
             const distPastR3 = +(effectiveDistKm - circleData.r3Km).toFixed(2);
@@ -1349,7 +1378,7 @@ export async function runStep3FinalEvaluation({
           }
         }
 
-       return {
+        return {
           ...baseCandidate,
           calculated_distance_to_anchor_km: effectiveDistKm,
           distance_from_anchor_center_km: distKm,
@@ -1388,7 +1417,7 @@ export async function runStep3FinalEvaluation({
 
     const selectedGuidelinesText = buildGuidelinesText(selectedGuidelines);
 
-   const verifiedUnhiddenStep2Json = JSON.stringify({
+    const verifiedUnhiddenStep2Json = JSON.stringify({
       unhiddenRealWorldPinsCount: unhiddenAiPins.length,
       evaluationModeSummary: selectedTaskData.evaluationMode,
       unhiddenRealWorldLocations: unhiddenAiPins.slice(0, 20).map((p, idx) => ({
@@ -1417,33 +1446,33 @@ You are an AI map quality rating assistant executing STEP 3 (FINAL RELEVANCE EVA
 
 CRITICAL OVERRIDE RULES FOR STEP 3 (NEVER VIOLATE THESE):
 0. PERMANENTLY CLOSED UNIQUE BUSINESS / NAVIGATIONAL TRAP (CRITICAL):
-  - If the query targets a specific brand/business in an explicit neighborhood/city (e.g., "max Benachity, Durgapur") and only 1 branch existed in that requested location—even if **Permanently Closed**:
-    - Treat the query as **Navigational**.
+- If the query targets a specific brand/business in an explicit neighborhood/city (e.g., "max Benachity, Durgapur") and only 1 branch existed in that requested location—even if **Permanently Closed**:
+  - Treat the query as **Navigational**.
     - If the candidate IS that exact closed branch, rate \`finalRating\` as **Navigational** AND set \`"isClosedOrNonExistent": true\` (mentioning it is Permanently Closed).
     - If the candidate is a different/unrelated business sharing a word (e.g., "Studio Max" Event Planning instead of Max fashion store), rate it **Bad** (\`User Intent Issue\`).
 1. NEVER CONFUSE "SECTION 10.7.6 / 10.7.7 (CATEGORY + LOCATION MODIFIER)" WITH "SECTION 10.6.3 (CHAIN BUSINESS + LOCATION MODIFIER)":
-   - Do NOT apply Section 10.6.3 (Chain Business) to Category or Generic School/Hospital/Hotel/Airport/Food queries!
-   - When a query is a Category or Sub-Category with a Location Modifier (e.g., "[Malappuram Vengara Girls School]", "[Kilkenny hotel]", "[airport berlin]", "[food in kottayam,kerala]"):
-     * Apply **Section 10.7.6 (Category Query with Location Modifier)** and **Section 10.7.7 (Navigational Results for Category Queries)**.
-     * If the query asks for a generic category like "girls school" (ഗേൾസ് സ്കൂൾ) or "food" in a locality (without naming "Government" / "ഗവൺമെൻ്റ്" or a specific restaurant/school brand in the query), it is **NOT Navigational**!
-     * Under Section 10.7.6, ALL matching category results inside the requested locality receive **Excellent** (NOT Navigational!), and results outside the requested locality are demoted based on distance from the requested locality and how many options exist inside (if many exist inside the locality, outside results are **Bad (Distance/Prominence Issue)**; if only 1 or few exist inside, a nearby match in an adjacent town is demoted to **Good** or **Acceptable** due to \`Distance/Prominence Issue\`).
+  - Do NOT apply Section 10.6.3 (Chain Business) to Category or Generic School/Hospital/Hotel/Airport/Food queries!
+  - When a query is a Category or Sub-Category with a Location Modifier (e.g., "[Malappuram Vengara Girls School]", "[Kilkenny hotel]", "[airport berlin]", "[food in kottayam,kerala]"):
+    - Apply **Section 10.7.6 (Category Query with Location Modifier)** and **Section 10.7.7 (Navigational Results for Category Queries)**.
+    - If the query asks for a generic category like "girls school" (ഗേൾസ് സ്കൂൾ) or "food" in a locality (without naming "Government" / "ഗവൺമെൻ്റ്" or a specific restaurant/school brand in the query), it is **NOT Navigational**!
+    - Under Section 10.7.6, ALL matching category results inside the requested locality receive **Excellent** (NOT Navigational!), and results outside the requested locality are demoted based on distance from the requested locality and how many options exist inside (if many exist inside the locality, outside results are **Bad (Distance/Prominence Issue)**; if only 1 or few exist inside, a nearby match in an adjacent town is demoted to **Good** or **Acceptable** due to \`Distance/Prominence Issue\`).
   - WORDING & EXACT-NAME CHECK (Section 10.7.7 TRAP):
-     * Compare the exact query wording against the candidate's name:
-     * Example A (\`[hotel kilkenny]\` -> Candidate "Hotel Kilkenny", or \`[trivandrum lodge]\` -> Candidate "Trivandrum Lodge"): If the anchor is in/near the requested city AND one prominent business matches the EXACT wording of the query, rate that exact-name business **Navigational**. Rate all other matching category results (other hotels/lodges) inside the requested locality as **Excellent** (because the query could also mean any hotel in that locality).
-     * Example B (\`[Kilkenny hotel]\`, \`[Malappuram Vengara Girls School]\`, or \`[trivandrum lodge]\` where NO exact name match exists): If no prominent business matches the exact wording of the query, **Navigational: NO** — rate ALL matching category results inside the requested locality **Excellent**!
-     - LOCAL KERALA / INDIA "HOTEL" TRAP: In Malayalam/India, "ഹോട്ടൽ" (Hotel) means a local restaurant. If a candidate located right inside/near the user's Fresh Viewport or User Location has the exact proper name matching the query (e.g. Candidate "ഷാർജ ഹോട്ടൽ" in Sulthan Bathery), it is a valid local exact-name match! Evaluate it relative to the local Viewport (eligible for **Navigational** or **Excellent** with \`confidence: "Requires Verification"\` and \`alternativeRating\` explaining the UAE city vs. local restaurant name match) — do NOT blindly rate an exact-name local business as \`Bad\`!
-2. NEVER HALLUCINATE "PERMANENTLY CLOSED" WHEN STATUS IS NULL:     * 
-   - Look at the candidate's \`status\` field in SELECTED STRUCTURED TASK INPUTS. If \`status\` is \`null\`, \`""\`, or \`"OPEN"\`, the business is **OPEN**!
-   - NEVER set \`"isClosedOrNonExistent": true\` unless the candidate's \`status\` explicitly says \`"CLOSED"\` / \`"PERMANENTLY_CLOSED"\` or ground truth explicitly proves the place does not exist!
+    - Compare the exact query wording against the candidate's name:
+    - Example A (\`[hotel kilkenny]\` -> Candidate "Hotel Kilkenny", or \`[trivandrum lodge]\` -> Candidate "Trivandrum Lodge"): If the anchor is in/near the requested city AND one prominent business matches the EXACT wording of the query, rate that exact-name business **Navigational**. Rate all other matching category results (other hotels/lodges) inside the requested locality as **Excellent** (because the query could also mean any hotel in that locality).
+    - Example B (\`[Kilkenny hotel]\`, \`[Malappuram Vengara Girls School]\`, or \`[trivandrum lodge]\` where NO exact name match exists): If no prominent business matches the exact wording of the query, **Navigational: NO** — rate ALL matching category results inside the requested locality **Excellent**!
+    - LOCAL KERALA / INDIA "HOTEL" TRAP: In Malayalam/India, "ഹോട്ടൽ" (Hotel) means a local restaurant. If a candidate located right inside/near the user's Fresh Viewport or User Location has the exact proper name matching the query (e.g. Candidate "ഷാർജ ഹോട്ടൽ" in Sulthan Bathery), it is a valid local exact-name match! Evaluate it relative to the local Viewport (eligible for **Navigational** or **Excellent** with \`confidence: "Requires Verification"\` and \`alternativeRating\` explaining the UAE city vs. local restaurant name match) — do NOT blindly rate an exact-name local business as \`Bad\`!
+2. NEVER HALLUCINATE "PERMANENTLY CLOSED" WHEN STATUS IS NULL:
+  - Look at the candidate's \`status\` field in SELECTED STRUCTURED TASK INPUTS. If \`status\` is \`null\`, \`""\`, or \`"OPEN"\`, the business is **OPEN**!
+  - NEVER set \`"isClosedOrNonExistent": true\` unless the candidate's \`status\` explicitly says \`"CLOSED"\` / \`"PERMANENTLY_CLOSED"\` or ground truth explicitly proves the place does not exist!
 3. NEVER PENALIZE RELEVANCE FOR THE "CATEGORY" FIELD:
-   - Do NOT use the candidate's \`category\` tag (e.g., "Shopping Plaza", "Public School", "Convenience Store") to mark a Fatal Flaw or demote Relevance!
-   - FOR OBSCURE OR UNFAMILIAR LOCAL BUSINESSES (e.g., query is "dental" and result is an unfamiliar local practitioner like "Dr. Ramu"): We cannot definitively know the doctor's exact specialty from the name alone. In such ambiguous cases, do not penalize relevance based purely on a missing or generic category tag; trust the provided business classification or assign \`"confidence": "Requires Verification"\` with an \`alternativeRating\` (demoting to Good or Acceptable if location matches, rather than assuming it is completely irrelevant).
-   4. SPECIFIC SUB-FEATURE / MENU / AMENITY / FUEL VERIFICATION (e.g., "CNG Station", "EV Charging", "Non-Veg Restaurant"):
-   - Rate its primary \`finalRating\` strictly based on its Map Circle Zone (\`Excellent\`, \`Good\`, or \`Acceptable\`) with ONLY \`"Distance/Prominence Issue"\` (if demoted for distance), and set \`"confidence": "Requires Verification"\` with \`"alternativeRating"\` explaining it drops to \`Bad (User Intent Issue)\` only if external verification confirms it lacks the requested feature.
+  - Do NOT use the candidate's \`category\` tag (e.g., "Shopping Plaza", "Public School", "Convenience Store") to mark a Fatal Flaw or demote Relevance!
+  - FOR OBSCURE OR UNFAMILIAR LOCAL BUSINESSES (e.g., query is "dental" and result is an unfamiliar local practitioner like "Dr. Ramu"): We cannot definitively know the doctor's exact specialty from the name alone. In such ambiguous cases, do not penalize relevance based purely on a missing or generic category tag; trust the provided business classification or assign \`"confidence": "Requires Verification"\` with an \`alternativeRating\` (demoting to Good or Acceptable if location matches, rather than assuming it is completely irrelevant).
+4. SPECIFIC SUB-FEATURE / MENU / AMENITY / FUEL VERIFICATION (e.g., "CNG Station", "EV Charging", "Non-Veg Restaurant"):
+  - Rate its primary \`finalRating\` strictly based on its Map Circle Zone (\`Excellent\`, \`Good\`, or \`Acceptable\`) with ONLY \`"Distance/Prominence Issue"\` (if demoted for distance), and set \`"confidence": "Requires Verification"\` with \`"alternativeRating"\` explaining it drops to \`Bad (User Intent Issue)\` only if external verification confirms it lacks the requested feature.
 5. FRESH VIEWPORT + USER INSIDE PROTECTION RULE (MINIMUM "ACCEPTABLE" FOR DISTANCE INSIDE VIEWPORT):
-   - When the viewport is Fresh and the User is Inside (\`FRESH_INSIDE\`) on a non-modifier query, any relevant candidate that is strictly INSIDE the Fresh Viewport rectangle (\`is_inside_viewport_bounds: true\`) must receive AT LEAST \`Acceptable\` for distance!
+  - When the viewport is Fresh and the User is Inside (\`FRESH_INSIDE\`) on a non-modifier query, any relevant candidate that is strictly INSIDE the Fresh Viewport rectangle (\`is_inside_viewport_bounds: true\`) must receive AT LEAST \`Acceptable\` for distance!
 6. BORDERLINE DISTANCE & ALTERNATIVE RATING RULE:
-   - Check \`borderline_and_alternative_guidance\` on each candidate and include \`confidence\` and \`alternativeRating\`.
+  - Check \`borderline_and_alternative_guidance\` on each candidate and include \`confidence\` and \`alternativeRating\`.
 
 CURRENT WORKFLOW STEP:
 ${step3.name || "Final Relevance Evaluation"}
