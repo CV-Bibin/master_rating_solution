@@ -5,13 +5,14 @@ import { GoogleGenAI } from "@google/genai";
 // 1. API KEY SETUP & PARSING
 // ==========================================
 const groqKeysString =
+  import.meta.env.VITE_GROQ_API_KEYS ||
   import.meta.env.GROQ_API_KEYS ||
   import.meta.env.VITE_GROQ_API_KEY ||
   "";
 
-const nvidiaKeysString =
-  import.meta.env.VITE_NVIDIA_API_KEYS ||
-  import.meta.env.VITE_NVIDIA_API_KEY ||
+const openRouterKeysString =
+  import.meta.env.VITE_OPENROUTER_API_KEYS ||
+  import.meta.env.VITE_OPENROUTER_API_KEY ||
   "";
 
 const geminiKeysString =
@@ -20,18 +21,20 @@ const geminiKeysString =
   "";
 
 const groqApiKeys = groqKeysString.split(",").map((key) => key.trim()).filter(Boolean);
-const nvidiaApiKeys = nvidiaKeysString.split(",").map((key) => key.trim()).filter(Boolean);
+const openRouterApiKeys = openRouterKeysString.split(",").map((key) => key.trim()).filter(Boolean);
 const geminiApiKeys = geminiKeysString.split(",").map((key) => key.trim()).filter(Boolean);
 
 let currentGroqClientIndex = 0;
-let currentNvidiaClientIndex = 0;
+let currentOpenRouterClientIndex = 0;
 let currentGeminiClientIndex = 0;
-const deadGeminiKeys = new Set(); // Automatically skips 401/403 keys for the rest of the session
+
+const deadOpenRouterKeys = new Set(); // Skips 401/403 keys for the rest of the session
+const deadGeminiKeys = new Set();     // Skips 401/403 keys for the rest of the session
 
 export const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // ==========================================
-// 2. GROQ API HANDLER (NEVER SKIPS - TRIES ALL KEYS)
+// 2. GROQ API HANDLER (PRIMARY FOR STEP 1 & STEP 2)
 // ==========================================
 const callGroq = async (prompt) => {
   const totalKeys = groqApiKeys.length;
@@ -47,14 +50,14 @@ const callGroq = async (prompt) => {
       const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
         method: "POST",
         headers: {
-          "Authorization": `Bearer ${key}`,
-          "Content-Type": "application/json"
+          Authorization: `Bearer ${key}`,
+          "Content-Type": "application/json",
         },
         body: JSON.stringify({
           model: "qwen/qwen3.8-27b",
           messages: [{ role: "user", content: prompt }],
-          temperature: 0.1
-        })
+          temperature: 0.1,
+        }),
       });
 
       if (!response.ok) {
@@ -65,87 +68,125 @@ const callGroq = async (prompt) => {
       }
 
       const data = await response.json();
-      // Advance pointer cleanly to the next key for the next request
+      const content = data?.choices?.[0]?.message?.content;
+      if (!content || !content.trim()) {
+        throw new Error("Groq returned an empty response.");
+      }
+
       currentGroqClientIndex = (keyIndex + 1) % totalKeys;
       console.log(`✅ SUCCESS: Groq (Qwen 3.8 27B) | Key ${keyIndex + 1}`);
-      return data.choices[0].message.content;
-
+      return content;
     } catch (error) {
       lastGroqError = error;
       console.warn(`⚠️ Groq Key ${keyIndex + 1} failed (${error.status || error.message}).`);
-      // If 413 (single prompt > 7,000 ITPM limit), all free Groq keys share the same 7,000 cap—fail over immediately
+      // 413 applies to all free Groq keys equally — fail over immediately
       if (error.status === 413) {
         throw error;
       }
     }
   }
 
-  // Advance starting index so next call starts on a fresh key
   currentGroqClientIndex = (currentGroqClientIndex + 1) % totalKeys;
   throw lastGroqError;
 };
 
 // ==========================================
-// 3. NVIDIA NIM HANDLER (REQUIRES VITE/BACKEND PROXY TO AVOID CORS)
+// 3. OPENROUTER HANDLER (PRIMARY FOR STEP 3 / BACKUP FOR STEP 1 & 2)
 // ==========================================
-const callNvidia = async (prompt) => {
-  // Uses local Vite proxy "/api/nvidia" if configured, otherwise skips cleanly if CORS blocks browser
-  const nvidiaEndpoint = import.meta.env.VITE_NVIDIA_PROXY_URL || "/api/nvidia/v1/chat/completions";
-  const nvidiaModels = [
-    "nvidia/nemotron-3.5-super-vl-120b-a12b",
-    "deepseek-ai/deepseek-v4.1-flash"
-  ];
+const callOpenRouter = async (prompt) => {
+  const openRouterModels = (
+    import.meta.env.VITE_OPENROUTER_MODELS ||
+    [
+      "nvidia/nemotron-3-ultra-550b-a55b:free",
+      "nvidia/nemotron-3.5-super-vl:free",
+      "baidu/ernie-5.5-flash-preview:free",
+      "google/gemma-4-31b-it:free",
+      "google/gemma-4-26b-a4b-it:free",
+    ].join(",")
+  )
+    .split(",")
+    .map((m) => m.trim())
+    .filter(Boolean);
 
-  let lastNvidiaError = null;
+  const totalKeys = openRouterApiKeys.length;
+  let lastOpenRouterError = null;
 
-  for (const model of nvidiaModels) {
-    const keyIndex = currentNvidiaClientIndex % nvidiaApiKeys.length;
-    const key = nvidiaApiKeys[keyIndex];
+  for (let mIdx = 0; mIdx < openRouterModels.length; mIdx++) {
+    const model = openRouterModels[mIdx];
+    let triedAnyKeyForModel = false;
 
-    try {
-      console.log(`🧠 Trying NVIDIA NIM (${model}) | Key ${keyIndex + 1}/${nvidiaApiKeys.length}`);
+    for (let kOffset = 0; kOffset < totalKeys; kOffset++) {
+      const keyIndex = (currentOpenRouterClientIndex + kOffset) % totalKeys;
+      if (deadOpenRouterKeys.has(keyIndex)) continue;
+      triedAnyKeyForModel = true;
 
-      const response = await fetch(nvidiaEndpoint, {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${key}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          model: model,
-          messages: [{ role: "user", content: prompt }],
-          temperature: 0.1,
-          max_tokens: 4096
-        })
-      });
+      const key = openRouterApiKeys[keyIndex];
 
-      if (!response.ok) {
-        const errText = await response.text();
-        const errorObj = new Error(`NVIDIA NIM Error (${response.status}): ${errText}`);
-        errorObj.status = response.status;
-        throw errorObj;
+      try {
+        console.log(
+          `🌐 [OpenRouter ${mIdx + 1}/${openRouterModels.length}] Trying ${model} | Key ${keyIndex + 1}/${totalKeys}`
+        );
+
+        const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${key}`,
+            "Content-Type": "application/json",
+            "HTTP-Referer": typeof window !== "undefined" ? window.location.origin : "http://localhost",
+            "X-Title": "Rater Pro Workspace",
+          },
+          body: JSON.stringify({
+            model,
+            messages: [{ role: "user", content: prompt }],
+            temperature: 0.1,
+            max_tokens: 8192,
+          }),
+        });
+
+        if (!response.ok) {
+          const errText = await response.text();
+          const errorObj = new Error(`OpenRouter Error (${response.status}): ${errText}`);
+          errorObj.status = response.status;
+          throw errorObj;
+        }
+
+        const data = await response.json();
+        const content = data?.choices?.[0]?.message?.content;
+
+        if (!content || !content.trim()) {
+          throw new Error(`OpenRouter (${model}) returned empty content.`);
+        }
+
+        currentOpenRouterClientIndex = (keyIndex + 1) % totalKeys;
+        console.log(`✅ SUCCESS: OpenRouter (${model}) | Key ${keyIndex + 1}`);
+        return content;
+      } catch (error) {
+        lastOpenRouterError = error;
+        const status = error?.status ?? null;
+        console.warn(
+          `⚠️ OpenRouter (${model}) Key ${keyIndex + 1} failed (${status || error.message}).`
+        );
+
+        if (status === 401 || status === 403) {
+          deadOpenRouterKeys.add(keyIndex);
+        } else if (status === 404 || status === 400 || status === 502 || status === 503) {
+          break; // Model unavailable — jump straight to next OpenRouter model
+        } else if (status === 429) {
+          await delay(800);
+        }
       }
+    }
 
-      const data = await response.json();
-      currentNvidiaClientIndex = (keyIndex + 1) % nvidiaApiKeys.length;
-      console.log(`✅ SUCCESS: NVIDIA NIM (${model}) | Key ${keyIndex + 1}`);
-      return data.choices[0].message.content;
-
-    } catch (error) {
-      lastNvidiaError = error;
-      console.warn(`⚠️ NVIDIA NIM (${model}) failed (${error.message}).`);
-      // If proxy route isn't set up (404 / Failed to fetch), break immediately to Gemini
-      if (error.status === 404 || error.message.includes("Failed to fetch")) {
-        throw error;
-      }
+    if (!triedAnyKeyForModel) {
+      throw new Error("All OpenRouter API keys returned 401/403 (invalid or restricted).");
     }
   }
 
-  throw lastNvidiaError;
+  throw lastOpenRouterError;
 };
 
 // ==========================================
-// 4. GEMINI API HANDLER (BACKUP CASCADE)
+// 4. GEMINI API HANDLER (FINAL BACKUP IF BOTH GROQ & OPENROUTER FAIL)
 // ==========================================
 const getGeminiClient = (keyIndex) => {
   if (geminiApiKeys.length === 0) throw new Error("No Gemini API keys configured.");
@@ -154,58 +195,16 @@ const getGeminiClient = (keyIndex) => {
   return new GoogleGenAI({ apiKey: key });
 };
 
-// ==========================================
-// MASTER MULTI-PROVIDER AUTO-HEALING EXECUTOR
-// ==========================================
-export const executeWithAutoHealing = async (prompt, maxRetries = 8) => {
+const callGeminiCascade = async (prompt) => {
   const modelCascade = (
     import.meta.env.VITE_GEMINI_MODELS ||
-    "gemini-3.5-flash-lite,gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash"
+    "gemini-3.5-flash-lite,gemini-3.8-flash,gemini-3.6-flash,gemini-3.1-flash-lite"
   )
     .split(",")
     .map((model) => model.trim())
     .filter(Boolean);
 
-  let lastError = null;
-  const estimatedTokens = Math.ceil(prompt.length / 3.5);
-
-  console.log("==============================================");
-  console.log(`⚖️ LOAD BALANCER | Est. Input: ~${estimatedTokens} tokens`);
-  console.log(`Groq Keys: ${groqApiKeys.length} | NVIDIA Keys: ${nvidiaApiKeys.length} | Gemini Keys: ${geminiApiKeys.length}`);
-  console.log("==============================================");
-
-  // ----------------------------------------------------
-  // TIER 1: GROQ (ALWAYS TRIED FIRST, NEVER SKIPPED)
-  // ----------------------------------------------------
-  if (groqApiKeys.length > 0) {
-    try {
-      return await callGroq(prompt);
-    } catch (error) {
-      lastError = error;
-      console.warn(`🛑 Groq failed (${error.status || error.message}). Failing over...`);
-    }
-  }
-
-  // ----------------------------------------------------
-  // TIER 2: NVIDIA NIM (VIA PROXY)
-  // ----------------------------------------------------
-  if (nvidiaApiKeys.length > 0 && import.meta.env.VITE_NVIDIA_PROXY_URL) {
-    try {
-      return await callNvidia(prompt);
-    } catch (error) {
-      lastError = error;
-      console.warn(`🛑 NVIDIA NIM failed. Failing over to Gemini Flash cascade...`);
-    }
-  }
-
-// ----------------------------------------------------
-  // TIER 3: GEMINI FLASH CASCADE (Model-by-Model -> Key-by-Key)
-  // ----------------------------------------------------
-  if (geminiApiKeys.length === 0) {
-    throw new Error(
-      `CRITICAL: All providers failed and no Gemini backup keys are available. Last error: ${lastError?.message}`
-    );
-  }
+  let lastGeminiError = null;
 
   for (let mIdx = 0; mIdx < modelCascade.length; mIdx++) {
     const currentModel = modelCascade[mIdx];
@@ -214,20 +213,17 @@ export const executeWithAutoHealing = async (prompt, maxRetries = 8) => {
 
     for (let kOffset = 0; kOffset < totalKeys; kOffset++) {
       const keyIndex = (currentGeminiClientIndex + kOffset) % totalKeys;
-
-      // Skip keys already proven 401/403 in this session
       if (deadGeminiKeys.has(keyIndex)) continue;
       triedAnyKeyForModel = true;
 
       try {
         console.log(
-          `[Gemini Backup | Model ${mIdx + 1}/${modelCascade.length}] Trying ${currentModel} | API Key ${keyIndex + 1}/${totalKeys}`
+          `[Gemini Final Backup | Model ${mIdx + 1}/${modelCascade.length}] Trying ${currentModel} | API Key ${keyIndex + 1}/${totalKeys}`
         );
 
         const ai = getGeminiClient(keyIndex);
         const apiConfig = {};
 
-        // Only enable search grounding if explicitly turned on via env
         if (import.meta.env.VITE_ENABLE_GEMINI_SEARCH === "true") {
           apiConfig.tools = [{ googleSearch: {} }];
         }
@@ -239,20 +235,20 @@ export const executeWithAutoHealing = async (prompt, maxRetries = 8) => {
         });
 
         if (!response || !response.text) {
-          throw new Error("AI returned an empty response (possible silent safety block).");
+          throw new Error("Gemini returned an empty response.");
         }
 
         currentGeminiClientIndex = (keyIndex + 1) % totalKeys;
         console.log(`✅ SUCCESS: ${currentModel} | API Key ${keyIndex + 1}`);
         return response.text;
       } catch (error) {
-        lastError = error;
+        lastGeminiError = error;
         const status = error?.status ?? error?.response?.status ?? error?.error?.code ?? null;
         const message = error?.message || "Unknown error";
 
         if (status === 404 || status === 400) {
           console.warn(`🛑 Model [${currentModel}] rejected (${status}). Moving to next model...`);
-          break; // Don't test other keys on a rejected model; move straight to next model
+          break;
         } else if (status === 401 || status === 403) {
           console.warn(`🛑 Key ${keyIndex + 1} Restricted (${status}). Blacklisting & rotating...`);
           deadGeminiKeys.add(keyIndex);
@@ -269,19 +265,68 @@ export const executeWithAutoHealing = async (prompt, maxRetries = 8) => {
             await delay(1500);
           }
         } else {
-          console.error(`❌ Unhandled Error on Key ${keyIndex + 1}: ${message}`);
+          console.error(`❌ Unhandled Gemini Error on Key ${keyIndex + 1}: ${message}`);
         }
       }
     }
 
     if (!triedAnyKeyForModel) {
-      throw new Error("CRITICAL: All Gemini API keys returned 401/403 (invalid or restricted).");
+      throw new Error("All Gemini API keys returned 401/403 (invalid or restricted).");
     }
 
     console.warn(`🔄 All keys exhausted for [${currentModel}]. Switching to next Gemini model...`);
   }
 
+  throw lastGeminiError || new Error("All Gemini models and keys failed.");
+};
+
+// ==========================================
+// MASTER MULTI-PROVIDER AUTO-HEALING EXECUTOR
+// - First Steps (Step 1 & 2): Groq -> OpenRouter -> Gemini
+// - Last Step (Step 3):       OpenRouter -> Groq -> Gemini
+// ==========================================
+export const executeWithAutoHealing = async (prompt) => {
+  let lastError = null;
+  const estimatedTokens = Math.ceil(prompt.length / 3.5);
+  const isFinalStep =
+    prompt.includes("STEP 3 (FINAL RELEVANCE EVALUATION)") ||
+    prompt.includes("executing STEP 3");
+
+  console.log("==============================================");
+  console.log(
+    `⚖️ LOAD BALANCER | ${isFinalStep ? "FINAL STEP (Step 3)" : "FIRST STEPS (Step 1/2)"} | Est. Input: ~${estimatedTokens} tokens`
+  );
+  console.log(
+    `Groq Keys: ${groqApiKeys.length} | OpenRouter Keys: ${openRouterApiKeys.length} | Gemini Keys: ${geminiApiKeys.length}`
+  );
+  console.log("==============================================");
+
+  // Build strict provider order based on step
+  const providerOrder = isFinalStep
+    ? [
+        { name: "OpenRouter", enabled: openRouterApiKeys.length > 0, fn: callOpenRouter },
+        { name: "Groq", enabled: groqApiKeys.length > 0, fn: callGroq },
+        { name: "Gemini", enabled: geminiApiKeys.length > 0, fn: callGeminiCascade },
+      ]
+    : [
+        { name: "Groq", enabled: groqApiKeys.length > 0, fn: callGroq },
+        { name: "OpenRouter", enabled: openRouterApiKeys.length > 0, fn: callOpenRouter },
+        { name: "Gemini", enabled: geminiApiKeys.length > 0, fn: callGeminiCascade },
+      ];
+
+  for (const provider of providerOrder) {
+    if (!provider.enabled) continue;
+    try {
+      return await provider.fn(prompt);
+    } catch (error) {
+      lastError = error;
+      console.warn(
+        `🛑 ${provider.name} failed (${error.status || error.message}). Failing over to next provider...`
+      );
+    }
+  }
+
   throw new Error(
-    `CRITICAL: Workflow failed across all models and keys. Last error: ${lastError?.message}`
+    `CRITICAL: Workflow failed across Groq, OpenRouter, and Gemini. Last error: ${lastError?.message}`
   );
 };
