@@ -6,7 +6,11 @@ function getDistanceKm(lat1, lon1, lat2, lon2) {
   const R = 6371;
   const dLat = (lat2 - lat1) * (Math.PI / 180);
   const dLon = (lon2 - lon1) * (Math.PI / 180);
-  const a = Math.sin(dLat / 2) ** 2 + Math.cos(lat1 * (Math.PI / 180)) * Math.cos(lat2 * (Math.PI / 180)) * Math.sin(dLon / 2) ** 2;
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(lat1 * (Math.PI / 180)) *
+      Math.cos(lat2 * (Math.PI / 180)) *
+      Math.sin(dLon / 2) ** 2;
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
@@ -59,14 +63,14 @@ function createRoundedBoxPolygon(viewportBounds, bufferMeters, cornerSegments = 
 // 🚀 NATIVE POLYGON RENDERER
 function LocalityPolygon({ geojson, placeName }) {
   const map = useMap();
-  
+
   useEffect(() => {
     if (!geojson || !map) return;
-    
+
     const feature = {
       type: "Feature",
       properties: { name: placeName },
-      geometry: geojson
+      geometry: geojson,
     };
 
     const layer = L.geoJSON(feature, {
@@ -75,8 +79,8 @@ function LocalityPolygon({ geojson, placeName }) {
         fillColor: "#d946ef", // Bright Fuchsia Fill
         fillOpacity: 0.15,
         weight: 4,
-        dashArray: "8 8"
-      }
+        dashArray: "8 8",
+      },
     }).addTo(map);
 
     try {
@@ -95,17 +99,16 @@ function LocalityPolygon({ geojson, placeName }) {
       }
     };
   }, [geojson, map, placeName]);
-  
+
   return null;
 }
 
-// 🔥 NEW: FALLBACK CAMERA PANNER (For small towns with no polygons)
+// 🔥 FALLBACK CAMERA PANNER (For small towns with no polygons)
 function AutoPanFallback({ center, radius }) {
   const map = useMap();
   useEffect(() => {
     if (!center || !map) return;
     try {
-      // Create a temporary circle just to calculate the visual bounds
       const tempCircle = L.circle(center, { radius });
       map.fitBounds(tempCircle.getBounds(), { padding: [40, 40], animate: true, maxZoom: 13 });
     } catch (e) {}
@@ -113,42 +116,61 @@ function AutoPanFallback({ center, radius }) {
   return null;
 }
 
-export default function DistanceDemotionZones({ 
-  showZones, 
-  intentData, 
-  viewportBounds, 
-  results = [], 
-  aiPins = [], 
+export default function DistanceDemotionZones({
+  showZones,
+  intentData,
+  viewportBounds,
+  results = [],
+  aiPins = [],
   userPoint,
-  hiddenAiPins = [] 
+  hiddenAiPins = [],
 }) {
   const [geoData, setGeoData] = useState(null);
-  
-  // NEW STATES to track loading and failures for small towns
   const [isFetchingBoundary, setIsFetchingBoundary] = useState(false);
   const [boundaryFetchAttempted, setBoundaryFetchAttempted] = useState(false);
 
-  const boundaryPlace = intentData?.boundaryHighlight 
-    || intentData?.["boundary Highlight"] 
-    || intentData?.boundary_highlight 
-    || intentData?.Boundary;
-    
+  const boundaryPlace =
+    intentData?.boundaryHighlight ||
+    intentData?.["boundary Highlight"] ||
+    intentData?.boundary_highlight ||
+    intentData?.Boundary;
 
   const locationIntentStr = String(intentData?.locationIntent || "").toUpperCase();
   const viewportStatusStr = String(intentData?.viewportStatus || "").toUpperCase();
-  
-  const isExplicit = locationIntentStr.includes("EXPLICIT") || viewportStatusStr.includes("EXPLICIT");
+
+  const isExplicit =
+    locationIntentStr.includes("EXPLICIT") || viewportStatusStr.includes("EXPLICIT");
   const isProximity = locationIntentStr.includes("PROXIMITY");
 
+  // Cleanly parse User Location whether passed as { lat, lng } or [lat, lng]
+  const userCoords = useMemo(() => {
+    if (Array.isArray(userPoint) && userPoint.length >= 2) {
+      const lat = parseFloat(userPoint[0]);
+      const lng = parseFloat(userPoint[1]);
+      if (Number.isFinite(lat) && Number.isFinite(lng)) return [lat, lng];
+    }
+    if (
+      userPoint &&
+      Number.isFinite(parseFloat(userPoint.lat)) &&
+      Number.isFinite(parseFloat(userPoint.lng))
+    ) {
+      return [parseFloat(userPoint.lat), parseFloat(userPoint.lng)];
+    }
+    return null;
+  }, [userPoint]);
+
+  // Used for Scenario 1 (Explicit Location) & OSM viewbox biasing
   const trueAnchor = useMemo(() => {
     if (intentData?.anchorCoordinates && intentData.anchorCoordinates.length === 2) {
       return intentData.anchorCoordinates;
     }
-    if (userPoint?.lat && userPoint?.lng) {
-      return [userPoint.lat, userPoint.lng];
-    }
-    return null;
-  }, [intentData, userPoint]);
+    return userCoords;
+  }, [intentData, userCoords]);
+
+  // FIX: Scenario 2 (Fresh+Inside) & Scenario 3 (Stale/Proximity) ALWAYS center on the User, never Result #1
+  const radialAnchor = useMemo(() => {
+    return userCoords || trueAnchor;
+  }, [userCoords, trueAnchor]);
 
   // SMART FETCHER WITH FALLBACK TRACKING
   useEffect(() => {
@@ -159,45 +181,57 @@ export default function DistanceDemotionZones({
         try {
           const query = encodeURIComponent(boundaryPlace);
           let url = `https://nominatim.openstreetmap.org/search?format=json&polygon_geojson=1&polygon_threshold=0.005&q=${query}&email=rating-app-dev@example.com`;
-          
+
           if (trueAnchor) {
             const [lat, lng] = trueAnchor;
             const viewbox = `${lng - 1.5},${lat + 1.5},${lng + 1.5},${lat - 1.5}`;
             url += `&viewbox=${viewbox}`;
           }
-          
+
           const res = await fetch(url);
           const data = await res.json();
-          
+
           if (!data || data.length === 0) {
-            console.warn(`[Boundary Error] No results found on OSM for: "${boundaryPlace}". Will use fallback circle.`);
+            console.warn(
+              `[Boundary Error] No results found on OSM for: "${boundaryPlace}". Will use fallback circle.`
+            );
             setGeoData(null);
           } else {
-            const validPolygons = data.filter(item => 
-              item.geojson && (item.geojson.type === "Polygon" || item.geojson.type === "MultiPolygon")
+            const validPolygons = data.filter(
+              (item) =>
+                item.geojson &&
+                (item.geojson.type === "Polygon" || item.geojson.type === "MultiPolygon")
             );
 
             if (validPolygons.length === 0) {
-              console.warn(`[Boundary Error] Small town detected. No polygon data for "${boundaryPlace}". Will use fallback circle.`);
+              console.warn(
+                `[Boundary Error] Small town detected. No polygon data for "${boundaryPlace}". Will use fallback circle.`
+              );
               setGeoData(null);
             } else {
               const wantsDistrict = boundaryPlace.toLowerCase().includes("district");
               let polyResult;
 
               if (!wantsDistrict) {
-                polyResult = validPolygons.find(item => item.addresstype === "city" || item.type === "city" || item.addresstype === "town");
+                polyResult = validPolygons.find(
+                  (item) =>
+                    item.addresstype === "city" ||
+                    item.type === "city" ||
+                    item.addresstype === "town"
+                );
                 if (!polyResult) {
-                  polyResult = validPolygons.find(item => 
-                    item.addresstype !== "county" && 
-                    item.addresstype !== "state" && 
-                    item.addresstype !== "district" &&
-                    !item.display_name.split(',')[0].toLowerCase().includes("district")
+                  polyResult = validPolygons.find(
+                    (item) =>
+                      item.addresstype !== "county" &&
+                      item.addresstype !== "state" &&
+                      item.addresstype !== "district" &&
+                      !item.display_name.split(",")[0].toLowerCase().includes("district")
                   );
                 }
               }
 
               if (!polyResult) polyResult = validPolygons[0];
-              
+
               setGeoData(polyResult.geojson);
             }
           }
@@ -226,47 +260,54 @@ export default function DistanceDemotionZones({
     return null;
   }, [viewportBounds]);
 
-  const getRadiiForAnchor = useCallback((anchorCoords) => {
-    if (!anchorCoords) return null;
-    const [lat, lng] = anchorCoords;
+  const getRadiiForAnchor = useCallback(
+    (anchorCoords) => {
+      if (!anchorCoords) return null;
+      const [lat, lng] = anchorCoords;
 
-    if (!aiPins || aiPins.length === 0) return { r1: 2000, r2: 3000, r3: 4500 }; 
+      if (!aiPins || aiPins.length === 0) return { r1: 2000, r2: 3000, r3: 4500 };
 
-    const distances = aiPins
-      .map((pin, index) => {
-        if (hiddenAiPins.includes(index)) return null; 
-        let ptLat = pin.point?.lat || pin.lat || null;
-        let ptLng = pin.point?.lng || pin.lng || null;
+      const distances = aiPins
+        .map((pin, index) => {
+          if (hiddenAiPins.includes(index)) return null;
+          let ptLat = pin.point?.lat || pin.lat || null;
+          let ptLng = pin.point?.lng || pin.lng || null;
 
-        if (!ptLat || !ptLng) {
-          const str = pin.latLng || pin.lat_lng || pin.realWorldLatLng || pin.pinLatLng;
-          if (str && typeof str === 'string') {
-            const parts = str.split(',');
-            if (parts.length === 2) {
-              ptLat = parseFloat(parts[0].trim());
-              ptLng = parseFloat(parts[1].trim());
+          if (!ptLat || !ptLng) {
+            const str = pin.latLng || pin.lat_lng || pin.realWorldLatLng || pin.pinLatLng;
+            if (str && typeof str === "string") {
+              const parts = str.split(",");
+              if (parts.length === 2) {
+                ptLat = parseFloat(parts[0].trim());
+                ptLng = parseFloat(parts[1].trim());
+              }
             }
           }
-        }
-        return (ptLat !== null && ptLng !== null && !isNaN(ptLat)) 
-          ? getDistanceKm(lat, lng, parseFloat(ptLat), parseFloat(ptLng)) * 1000 
-          : null;
-      })
-      .filter(d => d !== null)
-      .sort((a, b) => a - b); 
+          return ptLat !== null && ptLng !== null && !isNaN(ptLat)
+            ? getDistanceKm(lat, lng, parseFloat(ptLat), parseFloat(ptLng)) * 1000
+            : null;
+        })
+        .filter((d) => d !== null)
+        .sort((a, b) => a - b);
 
-    if (distances.length === 0) return { r1: 2000, r2: 3000, r3: 4500 };
+      if (distances.length === 0) return { r1: 2000, r2: 3000, r3: 4500 };
 
-    const r1 = distances[0] * 1.10; 
-    const nextR2 = distances.find(d => d > r1);
-    const r2 = nextR2 ? (nextR2 * 1.10) : (r1 * 1.5); 
-    const nextR3 = distances.find(d => d > r2);
-    const r3 = nextR3 ? (nextR3 * 1.10) : (r2 * 1.5);
+      const r1 = distances[0] * 1.1;
+      const nextR2 = distances.find((d) => d > r1);
+      const r2 = nextR2 ? nextR2 * 1.1 : r1 * 1.5;
+      const nextR3 = distances.find((d) => d > r2);
+      const r3 = nextR3 ? nextR3 * 1.1 : r2 * 1.5;
 
-    return { r1, r2, r3 };
-  }, [aiPins, hiddenAiPins]);
+      return { r1, r2, r3 };
+    },
+    [aiPins, hiddenAiPins]
+  );
 
-  const anchorRadii = useMemo(() => getRadiiForAnchor(trueAnchor), [getRadiiForAnchor, trueAnchor]);
+  // Measure radial circle distances strictly from radialAnchor (User Location)
+  const anchorRadii = useMemo(
+    () => getRadiiForAnchor(radialAnchor),
+    [getRadiiForAnchor, radialAnchor]
+  );
 
   if (!showZones || !intentData) return null;
 
@@ -274,43 +315,84 @@ export default function DistanceDemotionZones({
   // SCENARIO 1: EXPLICIT LOCATION
   // ==========================================
   if (isExplicit) {
-    // 1. If currently fetching, wait so circles don't flash
     if (isFetchingBoundary) return null;
 
-    // 2. If OSM gave us a polygon, render it
     if (geoData) {
       return <LocalityPolygon geojson={geoData} placeName={boundaryPlace} />;
     }
 
-    // 3. 🔥 THE FALLBACK: Small towns (Vendar/Kottarakkara) that have no OSM polygon
     if (boundaryFetchAttempted && trueAnchor) {
       return (
         <>
-          <Circle 
-            center={trueAnchor} 
-            radius={3000} // 3km fallback radius
-            pathOptions={{ color: "#d946ef", fillColor: "#d946ef", fillOpacity: 0.15, weight: 3, dashArray: "6 6" }} 
+          <Circle
+            center={trueAnchor}
+            radius={3000}
+            pathOptions={{
+              color: "#d946ef",
+              fillColor: "#d946ef",
+              fillOpacity: 0.15,
+              weight: 3,
+              dashArray: "6 6",
+            }}
           />
           <AutoPanFallback center={trueAnchor} radius={3000} />
         </>
       );
     }
-    
+
     return null;
   }
 
   // ==========================================
   // SCENARIO 2: FRESH VIEWPORT, USER INSIDE
   // ==========================================
-  if (viewportStatusStr.includes("FRESH") && viewportStatusStr.includes("INSIDE") && trueAnchor && anchorRadii) {
+  if (
+    viewportStatusStr.includes("FRESH") &&
+    viewportStatusStr.includes("INSIDE") &&
+    radialAnchor &&
+    anchorRadii
+  ) {
     return (
       <>
         {viewportBounds && (
-          <Rectangle bounds={viewportBounds} pathOptions={{ color: "#000000", fill: false, weight: 2, dashArray: "4 6" }} />
+          <Rectangle
+            bounds={viewportBounds}
+            pathOptions={{ color: "#000000", fill: false, weight: 2, dashArray: "4 6" }}
+          />
         )}
-        <Circle center={trueAnchor} radius={anchorRadii.r3} pathOptions={{ color: "#f97316", fillColor: "#ea580c", fillOpacity: 0.08, weight: 1.5, dashArray: "6 6" }} />
-        <Circle center={trueAnchor} radius={anchorRadii.r2} pathOptions={{ color: "#eab308", fillColor: "#facc15", fillOpacity: 0.12, weight: 2, dashArray: "6 6" }} />
-        <Circle center={trueAnchor} radius={anchorRadii.r1} pathOptions={{ color: "#22c55e", fillColor: "#22c55e", fillOpacity: 0.18, weight: 2.5, dashArray: "5 5" }} />
+        <Circle
+          center={radialAnchor}
+          radius={anchorRadii.r3}
+          pathOptions={{
+            color: "#f97316",
+            fillColor: "#ea580c",
+            fillOpacity: 0.08,
+            weight: 1.5,
+            dashArray: "6 6",
+          }}
+        />
+        <Circle
+          center={radialAnchor}
+          radius={anchorRadii.r2}
+          pathOptions={{
+            color: "#eab308",
+            fillColor: "#facc15",
+            fillOpacity: 0.12,
+            weight: 2,
+            dashArray: "6 6",
+          }}
+        />
+        <Circle
+          center={radialAnchor}
+          radius={anchorRadii.r1}
+          pathOptions={{
+            color: "#22c55e",
+            fillColor: "#22c55e",
+            fillOpacity: 0.18,
+            weight: 2.5,
+            dashArray: "5 5",
+          }}
+        />
       </>
     );
   }
@@ -318,22 +400,61 @@ export default function DistanceDemotionZones({
   // ==========================================
   // SCENARIO 3: STALE VIEWPORT, PROXIMITY, OR USER OVERRIDE
   // ==========================================
-  if ((viewportStatusStr.includes("STALE") || viewportStatusStr.includes("USER_OVERRIDE") || isProximity) && trueAnchor && anchorRadii) {
+  if (
+    (viewportStatusStr.includes("STALE") ||
+      viewportStatusStr.includes("USER_OVERRIDE") ||
+      isProximity) &&
+    radialAnchor &&
+    anchorRadii
+  ) {
     return (
       <>
-        <Circle center={trueAnchor} radius={anchorRadii.r3} pathOptions={{ color: "#f97316", fillColor: "#ea580c", fillOpacity: 0.08, weight: 1.5, dashArray: "6 6" }} />
-        <Circle center={trueAnchor} radius={anchorRadii.r2} pathOptions={{ color: "#eab308", fillColor: "#facc15", fillOpacity: 0.12, weight: 2, dashArray: "6 6" }} />
-        <Circle center={trueAnchor} radius={anchorRadii.r1} pathOptions={{ color: "#22c55e", fillColor: "#22c55e", fillOpacity: 0.18, weight: 2.5, dashArray: "5 5" }} />
+        <Circle
+          center={radialAnchor}
+          radius={anchorRadii.r3}
+          pathOptions={{
+            color: "#f97316",
+            fillColor: "#ea580c",
+            fillOpacity: 0.08,
+            weight: 1.5,
+            dashArray: "6 6",
+          }}
+        />
+        <Circle
+          center={radialAnchor}
+          radius={anchorRadii.r2}
+          pathOptions={{
+            color: "#eab308",
+            fillColor: "#facc15",
+            fillOpacity: 0.12,
+            weight: 2,
+            dashArray: "6 6",
+          }}
+        />
+        <Circle
+          center={radialAnchor}
+          radius={anchorRadii.r1}
+          pathOptions={{
+            color: "#22c55e",
+            fillColor: "#22c55e",
+            fillOpacity: 0.18,
+            weight: 2.5,
+            dashArray: "5 5",
+          }}
+        />
       </>
     );
   }
 
   // ==========================================
   // SCENARIO 4: FRESH VIEWPORT, USER OUTSIDE (UPDATED)
-  // Measures distance strictly from the outer viewport wall/corners and draws
-  // rounded-rectangle buffer zones completely outside all 4 corners of the viewport!
   // ==========================================
-  if (viewportStatusStr.includes("FRESH") && viewportStatusStr.includes("OUTSIDE") && viewportBounds && vpCenter) {
+  if (
+    viewportStatusStr.includes("FRESH") &&
+    viewportStatusStr.includes("OUTSIDE") &&
+    viewportBounds &&
+    vpCenter
+  ) {
     const minLat = Math.min(viewportBounds[0][0], viewportBounds[1][0]);
     const maxLat = Math.max(viewportBounds[0][0], viewportBounds[1][0]);
     const minLng = Math.min(viewportBounds[0][1], viewportBounds[1][1]);
@@ -349,8 +470,8 @@ export default function DistanceDemotionZones({
 
       if (!ptLat || !ptLng) {
         const str = pin.latLng || pin.lat_lng || pin.realWorldLatLng || pin.pinLatLng;
-        if (str && typeof str === 'string') {
-          const parts = str.split(',');
+        if (str && typeof str === "string") {
+          const parts = str.split(",");
           if (parts.length === 2) {
             ptLat = parseFloat(parts[0].trim());
             ptLng = parseFloat(parts[1].trim());
@@ -379,29 +500,52 @@ export default function DistanceDemotionZones({
     outsideWallDistances.sort((a, b) => a - b);
 
     if (hasInsideResults) {
-      // r2 = 1st buffer outside the viewport walls (Good / Demote by 1)
-      // r3 = 2nd buffer outside the viewport walls (Acceptable / Demote by 2)
-      const r2 = outsideWallDistances.length > 0 ? outsideWallDistances[0] * 1.10 : 2000;
-      const nextR3 = outsideWallDistances.find(d => d > r2);
-      const r3 = nextR3 ? nextR3 * 1.10 : r2 * 1.5;
+      const r2 = outsideWallDistances.length > 0 ? outsideWallDistances[0] * 1.1 : 2000;
+      const nextR3 = outsideWallDistances.find((d) => d > r2);
+      const r3 = nextR3 ? nextR3 * 1.1 : r2 * 1.5;
 
       const r3Ring = createRoundedBoxPolygon(viewportBounds, r3);
       const r2Ring = createRoundedBoxPolygon(viewportBounds, r2);
 
       return (
         <>
-          <Polygon positions={r3Ring} pathOptions={{ color: "#f97316", fillColor: "#ea580c", fillOpacity: 0.08, weight: 1.5, dashArray: "6 6" }} />
-          <Polygon positions={r2Ring} pathOptions={{ color: "#eab308", fillColor: "#facc15", fillOpacity: 0.12, weight: 2, dashArray: "6 6" }} />
-          <Rectangle bounds={viewportBounds} pathOptions={{ color: "#16a34a", fillColor: "#22c55e", fillOpacity: 0.25, weight: 3 }} />
+          <Polygon
+            positions={r3Ring}
+            pathOptions={{
+              color: "#f97316",
+              fillColor: "#ea580c",
+              fillOpacity: 0.08,
+              weight: 1.5,
+              dashArray: "6 6",
+            }}
+          />
+          <Polygon
+            positions={r2Ring}
+            pathOptions={{
+              color: "#eab308",
+              fillColor: "#facc15",
+              fillOpacity: 0.12,
+              weight: 2,
+              dashArray: "6 6",
+            }}
+          />
+          <Rectangle
+            bounds={viewportBounds}
+            pathOptions={{
+              color: "#16a34a",
+              fillColor: "#22c55e",
+              fillOpacity: 0.25,
+              weight: 3,
+            }}
+          />
         </>
       );
     } else {
-      // No results inside viewport: r1 (Excellent), r2 (Good), r3 (Acceptable) all wrap outside the viewport walls
-      const r1 = outsideWallDistances.length > 0 ? outsideWallDistances[0] * 1.10 : 2000;
-      const nextR2 = outsideWallDistances.find(d => d > r1);
-      const r2 = nextR2 ? nextR2 * 1.10 : r1 * 1.5;
-      const nextR3 = outsideWallDistances.find(d => d > r2);
-      const r3 = nextR3 ? nextR3 * 1.10 : r2 * 1.5;
+      const r1 = outsideWallDistances.length > 0 ? outsideWallDistances[0] * 1.1 : 2000;
+      const nextR2 = outsideWallDistances.find((d) => d > r1);
+      const r2 = nextR2 ? nextR2 * 1.1 : r1 * 1.5;
+      const nextR3 = outsideWallDistances.find((d) => d > r2);
+      const r3 = nextR3 ? nextR3 * 1.1 : r2 * 1.5;
 
       const r3Ring = createRoundedBoxPolygon(viewportBounds, r3);
       const r2Ring = createRoundedBoxPolygon(viewportBounds, r2);
@@ -409,10 +553,46 @@ export default function DistanceDemotionZones({
 
       return (
         <>
-          <Polygon positions={r3Ring} pathOptions={{ color: "#f97316", fillColor: "#ea580c", fillOpacity: 0.08, weight: 1.5, dashArray: "6 6" }} />
-          <Polygon positions={r2Ring} pathOptions={{ color: "#eab308", fillColor: "#facc15", fillOpacity: 0.12, weight: 2, dashArray: "6 6" }} />
-          <Polygon positions={r1Ring} pathOptions={{ color: "#22c55e", fillColor: "#22c55e", fillOpacity: 0.08, weight: 2.5, dashArray: "5 5" }} />
-          <Rectangle bounds={viewportBounds} pathOptions={{ color: "#000000", fill: false, weight: 2, dashArray: "4 6", opacity: 0.4 }} />
+          <Polygon
+            positions={r3Ring}
+            pathOptions={{
+              color: "#f97316",
+              fillColor: "#ea580c",
+              fillOpacity: 0.08,
+              weight: 1.5,
+              dashArray: "6 6",
+            }}
+          />
+          <Polygon
+            positions={r2Ring}
+            pathOptions={{
+              color: "#eab308",
+              fillColor: "#facc15",
+              fillOpacity: 0.12,
+              weight: 2,
+              dashArray: "6 6",
+            }}
+          />
+          <Polygon
+            positions={r1Ring}
+            pathOptions={{
+              color: "#22c55e",
+              fillColor: "#22c55e",
+              fillOpacity: 0.08,
+              weight: 2.5,
+              dashArray: "5 5",
+            }}
+          />
+          <Rectangle
+            bounds={viewportBounds}
+            pathOptions={{
+              color: "#000000",
+              fill: false,
+              weight: 2,
+              dashArray: "4 6",
+              opacity: 0.4,
+            }}
+          />
         </>
       );
     }

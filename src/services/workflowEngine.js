@@ -91,27 +91,15 @@ function formatGuidelineLabel(guide) {
 function buildGuidelinesText(guidelines) {
   if (!guidelines.length) return "";
   return guidelines
-    .map(
-      (guide) => `[PRIORITY ${guide.priority || 0}]
-GUIDELINE:
-${formatGuidelineLabel(guide)}
-
-TOPIC:
-${guide.topic || "General"}
-
-WHEN TO APPLY:
-${guide.condition || "No condition provided."}
-
-DIAGNOSTIC STEPS / CHECKLIST:
-${guide.diagnosticSteps || "No diagnostic checklist provided."}
-
-PRINCIPLE / RULE TEXT:
-${guide.principle || "No principle text provided."}
-
-EXPECTED AI OUTPUT:
-${guide.expectedOutput || "No specific output format provided."}`
-    )
-    .join("\n\n");
+    .map((guide) => {
+      const parts = [`[P${guide.priority || 0}] ${formatGuidelineLabel(guide)}`];
+      if (guide.condition) parts.push(`When: ${guide.condition}`);
+      if (guide.diagnosticSteps) parts.push(`Steps: ${guide.diagnosticSteps}`);
+      if (guide.principle) parts.push(`Rule: ${guide.principle}`);
+      if (guide.expectedOutput) parts.push(`Output: ${guide.expectedOutput}`);
+      return parts.join("\n");
+    })
+    .join("\n---\n");
 }
 
 function getStepGuidelines(step, allGuidelines) {
@@ -272,8 +260,9 @@ function compactLiveMapsForPrompt(placesList = [], anchorCoords = null) {
         (Array.isArray(p.types) ? p.types[0] : "POI"),
       address:
         p.realWorldAddress || p.address || p.formatted_address || p.vicinity || "",
-      latLng: latLngStr,
+     latLng: latLngStr,
       distKm,
+      status: p.businessStatus || p.business_status || p.status || "OPERATIONAL",
     };
   });
 }
@@ -514,7 +503,7 @@ export async function runAiWorkflow(projectId, parsedTask, onStepComplete, optio
       const isStep1 = sIdx === 0;
       const isStep2 = sIdx === 1;
 
-     const selectedTaskData = buildSelectedTaskData(
+      const selectedTaskData = buildSelectedTaskData(
         parsedTask,
         step.requiredInputKeys || []
       );
@@ -584,7 +573,7 @@ CRITICAL RULES FOR STEP 2:
 3. STRICT RELEVANCE FILTERING (Set \`"isRelevant": false\` when):
    - Wrong chain or brand (e.g., query asks for a specific brand, result is a different brand).
    - Wrong category or cuisine/service sub-type (e.g., "Vehicle Repair" for "CNG Station", "North Indian Restaurant" for "Eastern Indian Meals", "ATM" when user explicitly asked for a "Bank Branch").
-   - Permanently closed or does not satisfy Step 1's \`userIntent\`.
+   - Does not satisfy Step 1's \`userIntent\`. (Exception: if a place is the EXACT requested business in the requested locality and has \`status: "CLOSED_PERMANENTLY"\`, keep \`"isRelevant": true\` and note "PERMANENTLY CLOSED exact match" in \`verificationNotes\`.)
 4. LOCATION BOUNDARY CHECK (\`isStrictlyInsideLocation\`):
    - If Step 1 has an Explicit Location (e.g., "Nileshwaram"), set \`"isStrictlyInsideLocation": true\` ONLY if the place's address is inside that requested town/locality; set \`false\` if it is in a different town.
    - If Step 1 has NO Explicit Location modifier, set \`"isStrictlyInsideLocation": true\` for all places.
@@ -661,10 +650,10 @@ Return ONLY valid, closed JSON evaluating every rank from 1 to ${compactMapsArra
             const firstCandidatePt =
               isExplicitLoc && Array.isArray(parsedTask.results) && parsedTask.results.length > 0
                 ? safeExtractLatLng(
-                    parsedTask.results[0].lat_lng ||
-                      parsedTask.results[0].pinLatLng ||
-                      parsedTask.results[0].latLng
-                  )
+                  parsedTask.results[0].lat_lng ||
+                  parsedTask.results[0].pinLatLng ||
+                  parsedTask.results[0].latLng
+                )
                 : null;
 
             anchorCoords =
@@ -787,7 +776,7 @@ Return ONLY valid, closed JSON evaluating every rank from 1 to ${compactMapsArra
         }
       }
 
- // =========================================================================
+      // =========================================================================
       // AFTER STEP 2: SALVAGE PARTIAL/TRUNCATED GROQ JSON & AUTO-HYDRATE IDEAL STRUCTURE
       // Guarantees Admin Window NEVER shows "raw Text" and User Sidebar ALWAYS opens!
       // =========================================================================
@@ -817,7 +806,7 @@ Return ONLY valid, closed JSON evaluating every rank from 1 to ${compactMapsArra
             objectBlocks.forEach((block) => {
               try {
                 salvagedMatches.push(JSON.parse(block));
-              } catch (e) {}
+              } catch (e) { }
             });
           }
 
@@ -829,23 +818,23 @@ Return ONLY valid, closed JSON evaluating every rank from 1 to ${compactMapsArra
                   Number(m.rank) === rankNum ||
                   (m.realWorldName &&
                     String(m.realWorldName).toLowerCase() ===
-                      String(item.name || "").toLowerCase())
+                    String(item.name || "").toLowerCase())
               ) || salvagedMatches[idx];
 
             const isRel =
               aiMatch?.isRelevant !== undefined
                 ? Boolean(
-                    aiMatch.isRelevant !== false &&
-                      String(aiMatch.isRelevant).toLowerCase() !== "false"
-                  )
+                  aiMatch.isRelevant !== false &&
+                  String(aiMatch.isRelevant).toLowerCase() !== "false"
+                )
                 : true;
 
             const isInside =
               aiMatch?.isStrictlyInsideLocation !== undefined
                 ? Boolean(
-                    aiMatch.isStrictlyInsideLocation !== false &&
-                      String(aiMatch.isStrictlyInsideLocation).toLowerCase() !== "false"
-                  )
+                  aiMatch.isStrictlyInsideLocation !== false &&
+                  String(aiMatch.isStrictlyInsideLocation).toLowerCase() !== "false"
+                )
                 : true;
 
             return {
@@ -865,8 +854,11 @@ Return ONLY valid, closed JSON evaluating every rank from 1 to ${compactMapsArra
                   ? `Matches query intent for "${parsedTask.query}".`
                   : `Auto-hidden: does not match primary intent for "${parsedTask.query}".`),
               isStrictlyInsideLocation: isInside,
+             businessStatus: item.status || "OPERATIONAL",
               verificationNotes:
-                aiMatch?.verificationNotes || "Verified via Google Maps API.",
+                item.status === "CLOSED_PERMANENTLY"
+                  ? `⚠️ PERMANENTLY CLOSED on Google Maps. ${aiMatch?.verificationNotes || ""}`.trim()
+                  : aiMatch?.verificationNotes || "Verified via Google Maps API.",
             };
           });
 
@@ -1165,6 +1157,15 @@ export async function runStep3FinalEvaluation({
           resCoords[1]
         ).toFixed(2);
 
+        const baseCandidate = {
+          rank: res.rank,
+          name: res.name || res.title,
+          address: res.address,
+          category: res.category || res.type,
+          status: res.status ?? null,
+          lat_lng: res.lat_lng || res.pinLatLng || res.latLng,
+        };
+
         // =========================================================
         // CASE A: EXPLICIT LOCATION MODIFIER
         // =========================================================
@@ -1191,14 +1192,14 @@ export async function runStep3FinalEvaluation({
             }
 
             return {
-              ...res,
+              ...baseCandidate,
               distance_from_requested_locality_center_km: distKm,
               location_modifier_check: `STRICTLY INSIDE "${explicitLocalityName}"`,
               mandatory_location_modifier_rule: insideRule,
             };
           } else {
-            return {
-              ...res,
+          return {
+              ...baseCandidate,
               distance_from_requested_locality_center_km: distKm,
               location_modifier_check: `CHECK IF INSIDE OR OUTSIDE "${explicitLocalityName}"`,
               mandatory_location_modifier_rule:
@@ -1326,8 +1327,8 @@ export async function runStep3FinalEvaluation({
               borderlineGuidance = `BORDERLINE ACCEPTABLE / GOOD: Candidate (${effectiveDistKm} km) is only ${distToInnerYellow} km past the Yellow r2 boundary (${circleData.r2Km} km). Primary rating: Acceptable (Distance/Prominence Issue), Alternative rating: Good (Distance/Prominence Issue).`;
             } else if (distToOuterLimit < distToInnerYellow && distToOuterLimit <= r3Tolerance) {
               borderlineGuidance = `BORDERLINE ACCEPTABLE / BAD: Candidate (${effectiveDistKm} km) is only ${distToOuterLimit} km inside the outer boundary of Orange r3 (${circleData.r3Km} km). Primary rating: Acceptable (Distance/Prominence Issue), Alternative rating: ${isFreshInsideUserInside && isInsideViewportBox
-                  ? "Acceptable (Protected by Fresh Viewport Floor — cannot be Bad for distance)"
-                  : "Bad (Distance/Prominence Issue)"
+                ? "Acceptable (Protected by Fresh Viewport Floor — cannot be Bad for distance)"
+                : "Bad (Distance/Prominence Issue)"
                 }.`;
             }
           } else {
@@ -1348,8 +1349,8 @@ export async function runStep3FinalEvaluation({
           }
         }
 
-        return {
-          ...res,
+       return {
+          ...baseCandidate,
           calculated_distance_to_anchor_km: effectiveDistKm,
           distance_from_anchor_center_km: distKm,
           distance_from_viewport_wall_km: wallDistKm,
@@ -1387,10 +1388,10 @@ export async function runStep3FinalEvaluation({
 
     const selectedGuidelinesText = buildGuidelinesText(selectedGuidelines);
 
-  const verifiedUnhiddenStep2Json = JSON.stringify({
+   const verifiedUnhiddenStep2Json = JSON.stringify({
       unhiddenRealWorldPinsCount: unhiddenAiPins.length,
       evaluationModeSummary: selectedTaskData.evaluationMode,
-      unhiddenRealWorldLocations: unhiddenAiPins.slice(0, 15).map((p, idx) => ({
+      unhiddenRealWorldLocations: unhiddenAiPins.slice(0, 20).map((p, idx) => ({
         visibleRank: idx + 1,
         name: p.realWorldName || p.name,
         address: p.realWorldAddress || p.address,
@@ -1400,10 +1401,26 @@ export async function runStep3FinalEvaluation({
       })),
     });
 
+    const compactStep1Summary = JSON.stringify({
+      query: parsedTask.query,
+      queryType: qTypeRaw,
+      userIntent: extractDeepValue(step1Json, "userIntent"),
+      locationIntent: locationIntentStr,
+      viewportStatus: viewportStatusStr,
+      boundaryHighlight: explicitLocalityName || null,
+      isNavigational: isStep1Navigational,
+      anchorCoordinates: anchorCoords ? `${anchorCoords[0]}, ${anchorCoords[1]}` : null,
+    });
+
     const prompt = `
 You are an AI map quality rating assistant executing STEP 3 (FINAL RELEVANCE EVALUATION).
 
 CRITICAL OVERRIDE RULES FOR STEP 3 (NEVER VIOLATE THESE):
+0. PERMANENTLY CLOSED UNIQUE BUSINESS / NAVIGATIONAL TRAP (CRITICAL):
+  - If the query targets a specific brand/business in an explicit neighborhood/city (e.g., "max Benachity, Durgapur") and only 1 branch existed in that requested location—even if **Permanently Closed**:
+    - Treat the query as **Navigational**.
+    - If the candidate IS that exact closed branch, rate \`finalRating\` as **Navigational** AND set \`"isClosedOrNonExistent": true\` (mentioning it is Permanently Closed).
+    - If the candidate is a different/unrelated business sharing a word (e.g., "Studio Max" Event Planning instead of Max fashion store), rate it **Bad** (\`User Intent Issue\`).
 1. NEVER CONFUSE "SECTION 10.7.6 / 10.7.7 (CATEGORY + LOCATION MODIFIER)" WITH "SECTION 10.6.3 (CHAIN BUSINESS + LOCATION MODIFIER)":
    - Do NOT apply Section 10.6.3 (Chain Business) to Category or Generic School/Hospital/Hotel/Airport/Food queries!
    - When a query is a Category or Sub-Category with a Location Modifier (e.g., "[Malappuram Vengara Girls School]", "[Kilkenny hotel]", "[airport berlin]", "[food in kottayam,kerala]"):
@@ -1414,7 +1431,8 @@ CRITICAL OVERRIDE RULES FOR STEP 3 (NEVER VIOLATE THESE):
      * Compare the exact query wording against the candidate's name:
      * Example A (\`[hotel kilkenny]\` -> Candidate "Hotel Kilkenny", or \`[trivandrum lodge]\` -> Candidate "Trivandrum Lodge"): If the anchor is in/near the requested city AND one prominent business matches the EXACT wording of the query, rate that exact-name business **Navigational**. Rate all other matching category results (other hotels/lodges) inside the requested locality as **Excellent** (because the query could also mean any hotel in that locality).
      * Example B (\`[Kilkenny hotel]\`, \`[Malappuram Vengara Girls School]\`, or \`[trivandrum lodge]\` where NO exact name match exists): If no prominent business matches the exact wording of the query, **Navigational: NO** — rate ALL matching category results inside the requested locality **Excellent**!
-     * LOCAL KERALA / INDIA "HOTEL" TRAP: In Malayalam/India, "ഹോട്ടൽ" (Hotel) means a local restaurant. If a candidate located right inside/near the user's Fresh Viewport or User Location has the exact proper name matching the query (e.g. Candidate "ഷാർജ ഹോട്ടൽ" in Sulthan Bathery), it is a valid local exact-name match! Evaluate it relative to the local Viewport (eligible for **Navigational** or **Excellent** with \`confidence: "Requires Verification"\` and \`alternativeRating\` explaining the UAE city vs. local restaurant name match) — do NOT blindly rate an exact-name local business as \`Bad\`!2. NEVER HALLUCINATE "PERMANENTLY CLOSED" WHEN STATUS IS NULL:
+     - LOCAL KERALA / INDIA "HOTEL" TRAP: In Malayalam/India, "ഹോട്ടൽ" (Hotel) means a local restaurant. If a candidate located right inside/near the user's Fresh Viewport or User Location has the exact proper name matching the query (e.g. Candidate "ഷാർജ ഹോട്ടൽ" in Sulthan Bathery), it is a valid local exact-name match! Evaluate it relative to the local Viewport (eligible for **Navigational** or **Excellent** with \`confidence: "Requires Verification"\` and \`alternativeRating\` explaining the UAE city vs. local restaurant name match) — do NOT blindly rate an exact-name local business as \`Bad\`!
+2. NEVER HALLUCINATE "PERMANENTLY CLOSED" WHEN STATUS IS NULL:     * 
    - Look at the candidate's \`status\` field in SELECTED STRUCTURED TASK INPUTS. If \`status\` is \`null\`, \`""\`, or \`"OPEN"\`, the business is **OPEN**!
    - NEVER set \`"isClosedOrNonExistent": true\` unless the candidate's \`status\` explicitly says \`"CLOSED"\` / \`"PERMANENTLY_CLOSED"\` or ground truth explicitly proves the place does not exist!
 3. NEVER PENALIZE RELEVANCE FOR THE "CATEGORY" FIELD:
@@ -1431,10 +1449,10 @@ CURRENT WORKFLOW STEP:
 ${step3.name || "Final Relevance Evaluation"}
 
 SELECTED STRUCTURED TASK INPUTS:
-${JSON.stringify(selectedTaskData, null, 2)}
+${JSON.stringify(selectedTaskData)}
 
-STEP 1 OUTPUT (QUERY INTENT & ANCHOR):
-${previousSteps[0].result}
+STEP 1 SUMMARY (QUERY INTENT & ANCHOR):
+${compactStep1Summary}
 
 STEP 2 VERIFIED UNHIDDEN REAL-WORLD RESULTS (HIDDEN PINS EXCLUDED):
 ${verifiedUnhiddenStep2Json}

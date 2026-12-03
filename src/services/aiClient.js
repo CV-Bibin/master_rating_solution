@@ -26,6 +26,7 @@ const geminiApiKeys = geminiKeysString.split(",").map((key) => key.trim()).filte
 let currentGroqClientIndex = 0;
 let currentNvidiaClientIndex = 0;
 let currentGeminiClientIndex = 0;
+const deadGeminiKeys = new Set(); // Automatically skips 401/403 keys for the rest of the session
 
 export const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -159,7 +160,7 @@ const getGeminiClient = (keyIndex) => {
 export const executeWithAutoHealing = async (prompt, maxRetries = 8) => {
   const modelCascade = (
     import.meta.env.VITE_GEMINI_MODELS ||
-    "gemini-2.5-flash,gemini-3.5-flash,gemini-3.6-flash,gemini-3.8-flash"
+    "gemini-3.5-flash-lite,gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash"
   )
     .split(",")
     .map((model) => model.trim())
@@ -197,77 +198,90 @@ export const executeWithAutoHealing = async (prompt, maxRetries = 8) => {
     }
   }
 
-  // ----------------------------------------------------
-  // TIER 3: GEMINI FLASH CASCADE (2.5 -> 3.5 -> 3.6 -> 3.8)
+// ----------------------------------------------------
+  // TIER 3: GEMINI FLASH CASCADE (Model-by-Model -> Key-by-Key)
   // ----------------------------------------------------
   if (geminiApiKeys.length === 0) {
-    throw new Error(`CRITICAL: All providers failed and no Gemini backup keys are available. Last error: ${lastError?.message}`);
+    throw new Error(
+      `CRITICAL: All providers failed and no Gemini backup keys are available. Last error: ${lastError?.message}`
+    );
   }
 
-  let currentModelIndex = 0;
+  for (let mIdx = 0; mIdx < modelCascade.length; mIdx++) {
+    const currentModel = modelCascade[mIdx];
+    const totalKeys = geminiApiKeys.length;
+    let triedAnyKeyForModel = false;
 
-  for (let attempt = 1; attempt <= maxRetries; attempt++) {
-    let currentModel = modelCascade[currentModelIndex];
-    const keyIndex = currentGeminiClientIndex % geminiApiKeys.length;
+    for (let kOffset = 0; kOffset < totalKeys; kOffset++) {
+      const keyIndex = (currentGeminiClientIndex + kOffset) % totalKeys;
 
-    try {
-      console.log(`[Gemini Backup Attempt ${attempt}/${maxRetries}] Trying ${currentModel} | API Key ${keyIndex + 1}/${geminiApiKeys.length}`);
+      // Skip keys already proven 401/403 in this session
+      if (deadGeminiKeys.has(keyIndex)) continue;
+      triedAnyKeyForModel = true;
 
-      const ai = getGeminiClient(keyIndex);
-      const isGemini3Series = currentModel.includes("gemini-3");
+      try {
+        console.log(
+          `[Gemini Backup | Model ${mIdx + 1}/${modelCascade.length}] Trying ${currentModel} | API Key ${keyIndex + 1}/${totalKeys}`
+        );
 
-      let apiConfig = { tools: [{ googleSearch: {} }] };
+        const ai = getGeminiClient(keyIndex);
+        const apiConfig = {};
 
-      if (isGemini3Series) {
-        apiConfig.thinkingConfig = {
-          thinkingLevel: currentModel === "gemini-3.7-flash" ? "high" : "medium"
-        };
-      }
-
-      const response = await ai.models.generateContent({
-        model: currentModel,
-        contents: prompt,
-        config: apiConfig,
-      });
-
-      if (!response || !response.text) {
-        throw new Error("AI returned an empty response (possible silent safety block).");
-      }
-
-      currentGeminiClientIndex = (keyIndex + 1) % geminiApiKeys.length;
-      console.log(`✅ SUCCESS: ${currentModel} | API Key ${keyIndex + 1}`);
-      return response.text;
-
-    } catch (error) {
-      lastError = error;
-      const status = error?.status ?? error?.response?.status ?? error?.error?.code ?? null;
-      const message = error?.message || "Unknown error";
-
-      if (status === 429 || status === 503) {
-        const isQuotaExhausted = message.toLowerCase().includes("quota") || message.toLowerCase().includes("resource_exhausted");
-        if (isQuotaExhausted) {
-          console.warn(`🛑 Gemini API Key ${keyIndex + 1} Exhausted. Rotating...`);
-          currentGeminiClientIndex = (keyIndex + 1) % geminiApiKeys.length;
-        } else {
-          console.warn(`⚠️ Gemini Rate Limited (${status}). Waiting 5s...`);
-          await delay(5000);
+        // Only enable search grounding if explicitly turned on via env
+        if (import.meta.env.VITE_ENABLE_GEMINI_SEARCH === "true") {
+          apiConfig.tools = [{ googleSearch: {} }];
         }
-      } else if (status === 404 || status === 400) {
-        console.warn(`🛑 Model [${currentModel}] rejected (${status}). Fallback initiated...`);
-        if (currentModelIndex < modelCascade.length - 1) {
-          currentModelIndex++;
-        } else {
-          throw error;
+
+        const response = await ai.models.generateContent({
+          model: currentModel,
+          contents: prompt,
+          config: apiConfig,
+        });
+
+        if (!response || !response.text) {
+          throw new Error("AI returned an empty response (possible silent safety block).");
         }
-      } else if (status === 401 || status === 403) {
-        console.warn(`🛑 Restricted Key (${status}). Rotating...`);
-        currentGeminiClientIndex = (keyIndex + 1) % geminiApiKeys.length;
-      } else {
-        console.error(`❌ Unhandled Error: ${message}`);
-        currentGeminiClientIndex = (keyIndex + 1) % geminiApiKeys.length;
+
+        currentGeminiClientIndex = (keyIndex + 1) % totalKeys;
+        console.log(`✅ SUCCESS: ${currentModel} | API Key ${keyIndex + 1}`);
+        return response.text;
+      } catch (error) {
+        lastError = error;
+        const status = error?.status ?? error?.response?.status ?? error?.error?.code ?? null;
+        const message = error?.message || "Unknown error";
+
+        if (status === 404 || status === 400) {
+          console.warn(`🛑 Model [${currentModel}] rejected (${status}). Moving to next model...`);
+          break; // Don't test other keys on a rejected model; move straight to next model
+        } else if (status === 401 || status === 403) {
+          console.warn(`🛑 Key ${keyIndex + 1} Restricted (${status}). Blacklisting & rotating...`);
+          deadGeminiKeys.add(keyIndex);
+        } else if (status === 429 || status === 503) {
+          const isQuotaExhausted =
+            message.toLowerCase().includes("quota") ||
+            message.toLowerCase().includes("resource_exhausted");
+          if (isQuotaExhausted) {
+            console.warn(
+              `🛑 Key ${keyIndex + 1} exhausted on [${currentModel}]. Trying next key...`
+            );
+          } else {
+            console.warn(`⚠️ Rate Limited (${status}) on Key ${keyIndex + 1}. Waiting 1.5s...`);
+            await delay(1500);
+          }
+        } else {
+          console.error(`❌ Unhandled Error on Key ${keyIndex + 1}: ${message}`);
+        }
       }
     }
+
+    if (!triedAnyKeyForModel) {
+      throw new Error("CRITICAL: All Gemini API keys returned 401/403 (invalid or restricted).");
+    }
+
+    console.warn(`🔄 All keys exhausted for [${currentModel}]. Switching to next Gemini model...`);
   }
 
-  throw new Error(`CRITICAL: Workflow failed across all attempts. Last error: ${lastError?.message}`);
+  throw new Error(
+    `CRITICAL: Workflow failed across all models and keys. Last error: ${lastError?.message}`
+  );
 };
