@@ -1,8 +1,8 @@
 {
   "rewrites": [
-    {
-      "source": "/(.*)",
-      "destination": "/index.html"
-    }
+    { "source": "/api/mistral/v1/chat/completions", "destination": "/api/llm-proxy?provider=mistral" },
+    { "source": "/api/sambanova/v1/chat/completions", "destination": "/api/llm-proxy?provider=sambanova" },
+    { "source": "/api/nvidia/v1/chat/completions", "destination": "/api/llm-proxy?provider=nvidia" },
+    { "source": "/(.*)", "destination": "/index.html" }
   ]
 }

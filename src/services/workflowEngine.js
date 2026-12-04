@@ -758,20 +758,25 @@ Return ONLY valid, closed JSON evaluating every rank from 1 to ${compactMapsArra
               if (Array.isArray(resFallback)) liveMapsData.push(...resFallback);
             }
 
-            // 3. Safe Deduplication
+            // 3. Safe Deduplication + Re-Sort by Distance Before Top-20 Cap
             const seenIds = new Set();
             const mergedResults = [];
             for (const place of liveMapsData) {
               const id =
                 place.place_id ||
                 place.id ||
-                `${place.realWorldName || place.name}_${place.realWorldLatLng || place.lat_lng || ""}`;
+                `${place.realWorldName || place.name}_${
+                  place.realWorldLatLng || place.lat_lng || place.latLng || ""
+                }`;
               if (!seenIds.has(id)) {
                 seenIds.add(id);
                 mergedResults.push(place);
               }
             }
 
+            mergedResults.sort(
+              (a, b) => (a.rawDistance ?? 999) - (b.rawDistance ?? 999)
+            );
             liveMapsData = mergedResults;
 
             if (isExplicitLoc && Array.isArray(liveMapsData) && liveMapsData.length > 0) {

@@ -4,9 +4,12 @@ function getDistanceInKm(lat1, lon1, lat2, lon2) {
   const R = 6371;
   const dLat = (lat2 - lat1) * (Math.PI / 180);
   const dLon = (lon2 - lon1) * (Math.PI / 180);
-  const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) + 
-            Math.cos(lat1 * (Math.PI / 180)) * Math.cos(lat2 * (Math.PI / 180)) * 
-            Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(lat1 * (Math.PI / 180)) *
+      Math.cos(lat2 * (Math.PI / 180)) *
+      Math.sin(dLon / 2) *
+      Math.sin(dLon / 2);
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   return R * c;
 }
@@ -20,101 +23,139 @@ export async function searchNearbyPlaces(searchQuery, locationString = "", inten
     return [];
   }
 
-  const apiKey = keysString.split(/[,\s]+/)[0];
+  const apiKey = keysString.split(/[,\s]+/).filter(Boolean)[0];
 
   let anchorLat = null;
   let anchorLng = null;
-  const coordsMatch = locationString.match(/(-?\d+\.\d+)[^\d-]+(-?\d+\.\d+)/);
-  
+  const coordsMatch = String(locationString || "").match(/(-?\d+\.\d+)[^\d-]+(-?\d+\.\d+)/);
+
   if (coordsMatch) {
     anchorLat = parseFloat(coordsMatch[1]);
     anchorLng = parseFloat(coordsMatch[2]);
   }
 
-  let cleanQuery = searchQuery.trim();
-  let searchRadius = 15000; // Default 15km radius
+  const cleanQuery = searchQuery.trim();
+  let searchRadius = 15000; // Default 15km bias radius
+  let useDistanceRanking = false;
 
   // ==========================================================
-  // SMART QUERY ADJUSTMENT: ONLY FOR CHAIN/CATEGORY + LOCATION MODIFIER
+  // SMART QUERY & RANKING ADJUSTMENT
   // ==========================================================
   if (intentData) {
     const qType = (intentData.queryType || intentData.QueryType || "").toLowerCase();
-    
-    // Check if it is a Chain, Category, or Business
-    const isChainOrCategory = qType.includes("chain") || qType.includes("category") || qType.includes("business");
+    const locIntent = String(
+      intentData.locationIntent || intentData.LocationIntent || intentData.viewportStatus || ""
+    ).toUpperCase();
+    const boundaryHighlight = String(
+      intentData.boundaryHighlight || intentData.explicitLocationModifier || ""
+    ).trim();
 
-    // If workflowEngine successfully stripped the city from the string, expand the radius to 50km!
-    // (cleanQuery is now just the brand, e.g., "KFC")
+    const isChainOrCategory =
+      qType.includes("chain") || qType.includes("category") || qType.includes("business");
+    const isExplicitLoc =
+      locIntent.includes("EXPLICIT") ||
+      (boundaryHighlight !== "" &&
+        boundaryHighlight.toLowerCase() !== "null" &&
+        boundaryHighlight.toLowerCase() !== "none");
+
+    // Expand bias radius to 50km for stripped chain/category searches
     if (isChainOrCategory && intentData.isLocationStripped) {
       searchRadius = 50000;
     }
+
+    // For proximity / non-explicit chain or category queries, rank strictly by DISTANCE
+    if (!isExplicitLoc && isChainOrCategory) {
+      useDistanceRanking = true;
+    }
   }
 
-  const url = 'https://places.googleapis.com/v1/places:searchText';
-  const requestBody = { textQuery: cleanQuery };
+  const url = "https://places.googleapis.com/v1/places:searchText";
+  const requestBody = {
+    textQuery: cleanQuery,
+    pageSize: 20,
+  };
 
-  console.log("========== GOOGLE MAPS QUERY ==========");
-console.log("Query sent to Maps API:", requestBody.textQuery);
-console.log("=======================================");
+  if (useDistanceRanking && anchorLat !== null && anchorLng !== null) {
+    requestBody.rankPreference = "DISTANCE";
+  }
 
   // Pass coordinates explicitly into locationBias so Google prioritizes true proximity
   if (anchorLat !== null && anchorLng !== null) {
     requestBody.locationBias = {
       circle: {
         center: { latitude: anchorLat, longitude: anchorLng },
-        radius: searchRadius
-      }
+        radius: searchRadius,
+      },
     };
   }
 
+  console.log("========== GOOGLE MAPS QUERY ==========");
+  console.log(
+    "Query sent to Maps API:",
+    requestBody.textQuery,
+    "| Rank:",
+    requestBody.rankPreference || "RELEVANCE"
+  );
+  console.log("=======================================");
+
   try {
     const response = await fetch(url, {
-      method: 'POST',
+      method: "POST",
       headers: {
-        'Content-Type': 'application/json',
-        'X-Goog-Api-Key': apiKey,
-        // Include category types in the FieldMask
-        'X-Goog-FieldMask': 'places.displayName,places.formattedAddress,places.location,places.primaryTypeDisplayName,places.types,places.businessStatus'
+        "Content-Type": "application/json",
+        "X-Goog-Api-Key": apiKey,
+        // Include places.id so identically named chain branches (e.g. multiple "KFC" stores) are never merged as duplicates
+        "X-Goog-FieldMask":
+          "places.id,places.displayName,places.formattedAddress,places.location,places.primaryTypeDisplayName,places.types,places.businessStatus",
       },
-      body: JSON.stringify(requestBody)
+      body: JSON.stringify(requestBody),
     });
 
-    if (!response.ok) return [];
+    if (!response.ok) {
+      const errText = await response.text().catch(() => "");
+      console.warn(`Google Places API Error (${response.status}):`, errText);
+      return [];
+    }
 
     const data = await response.json();
-    let processedResults = [];
+    const processedResults = [];
 
     for (const place of data.places || []) {
       const placeLat = place.location?.latitude;
       const placeLng = place.location?.longitude;
-      
+
       let distanceKm = null;
-      if (anchorLat !== null && anchorLng !== null && placeLat && placeLng) {
+      if (anchorLat !== null && anchorLng !== null && placeLat != null && placeLng != null) {
         distanceKm = getDistanceInKm(anchorLat, anchorLng, placeLat, placeLng);
       }
 
       // Keep the hard limit consistent with Step 2 rules
       if (distanceKm !== null && distanceKm > 50) continue;
 
-      const safeDistance = distanceKm !== null ? `${distanceKm.toFixed(2)} km` : "Distance unavailable";
-      const safeLatLng = (placeLat && placeLng) ? `${placeLat}, ${placeLng}` : "0.0, 0.0";
+      const safeDistance =
+        distanceKm !== null ? `${distanceKm.toFixed(2)} km` : "Distance unavailable";
+      const safeLatLng =
+        placeLat != null && placeLng != null ? `${placeLat}, ${placeLng}` : "0.0, 0.0";
 
       // Extract and format the business category
       const primaryType = place.primaryTypeDisplayName?.text;
-      let fallbackType = place.types?.[0]?.replace(/_/g, ' ') || "";
+      const fallbackType = place.types?.[0]?.replace(/_/g, " ") || "";
       let category = primaryType || fallbackType || "Uncategorized";
       category = category.charAt(0).toUpperCase() + category.slice(1);
 
       processedResults.push({
+        id: place.id || null,
+        place_id: place.id || null,
         name: place.displayName?.text || "Unknown Name",
-        category: category,
+        category,
         address: place.formattedAddress || "No address provided",
         latLng: safeLatLng,
+        lat_lng: safeLatLng,
         distanceFromUser: safeDistance,
         businessStatus: place.businessStatus || "OPERATIONAL",
         rawDistance: distanceKm !== null ? distanceKm : 999, // Used for sorting
         lat: placeLat,
-        lng: placeLng
+        lng: placeLng,
       });
     }
 
@@ -122,7 +163,7 @@ console.log("=======================================");
     processedResults.sort((a, b) => a.rawDistance - b.rawDistance);
 
     // ==========================================================
-    // SMART PROXIMITY FILTER: Drop results extremely close to each other
+    // SMART PROXIMITY FILTER: Drop duplicate pins at the exact same spot
     // ==========================================================
     const filteredResults = [];
     const DEDUPLICATION_THRESHOLD_KM = 0.015; // 15 meters threshold
@@ -131,8 +172,18 @@ console.log("=======================================");
       let isTooClose = false;
 
       for (const accepted of filteredResults) {
-        if (candidate.lat && candidate.lng && accepted.lat && accepted.lng) {
-          const separationKm = getDistanceInKm(accepted.lat, accepted.lng, candidate.lat, candidate.lng);
+        if (
+          candidate.lat != null &&
+          candidate.lng != null &&
+          accepted.lat != null &&
+          accepted.lng != null
+        ) {
+          const separationKm = getDistanceInKm(
+            accepted.lat,
+            accepted.lng,
+            candidate.lat,
+            candidate.lng
+          );
           if (separationKm < DEDUPLICATION_THRESHOLD_KM) {
             isTooClose = true;
             break;
@@ -148,9 +199,8 @@ console.log("=======================================");
     // Return up to 20 distinct, non-overlapping results
     return filteredResults.slice(0, 20).map((place, index) => ({
       rank: index + 1,
-      ...place
+      ...place,
     }));
-
   } catch (error) {
     console.error("Google Fetch Error:", error);
     return [];

@@ -10,6 +10,16 @@ const groqKeysString =
   import.meta.env.VITE_GROQ_API_KEY ||
   "";
 
+const mistralKeysString =
+  import.meta.env.VITE_MISTRAL_API_KEYS ||
+  import.meta.env.VITE_MISTRAL_API_KEY ||
+  "";
+
+const sambaNovaKeysString =
+  import.meta.env.VITE_SAMBANOVA_API_KEYS ||
+  import.meta.env.VITE_SAMBANOVA_API_KEY ||
+  "";
+
 const openRouterKeysString =
   import.meta.env.VITE_OPENROUTER_API_KEYS ||
   import.meta.env.VITE_OPENROUTER_API_KEY ||
@@ -21,13 +31,19 @@ const geminiKeysString =
   "";
 
 const groqApiKeys = groqKeysString.split(",").map((key) => key.trim()).filter(Boolean);
+const mistralApiKeys = mistralKeysString.split(",").map((key) => key.trim()).filter(Boolean);
+const sambaNovaApiKeys = sambaNovaKeysString.split(",").map((key) => key.trim()).filter(Boolean);
 const openRouterApiKeys = openRouterKeysString.split(",").map((key) => key.trim()).filter(Boolean);
 const geminiApiKeys = geminiKeysString.split(",").map((key) => key.trim()).filter(Boolean);
 
 let currentGroqClientIndex = 0;
+let currentMistralClientIndex = 0;
+let currentSambaNovaClientIndex = 0;
 let currentOpenRouterClientIndex = 0;
 let currentGeminiClientIndex = 0;
 
+const deadMistralKeys = new Set();    // Skips 401/403 keys for the rest of the session
+const deadSambaNovaKeys = new Set();  // Skips 401/403 keys for the rest of the session
 const deadOpenRouterKeys = new Set(); // Skips 401/403 keys for the rest of the session
 const deadGeminiKeys = new Set();     // Skips 401/403 keys for the rest of the session
 
@@ -119,16 +135,275 @@ const callGroq = async (prompt) => {
 };
 
 // ==========================================
-// 3. OPENROUTER HANDLER (FAST MODELS FIRST + RESPONSE HEALING + JSON VALIDATION)
+// 3. MISTRAL AI HANDLER (FREE-MODE MODELS FIRST; 403 MOVES TO NEXT MODEL INSTEAD OF KILLING KEY)
+// ==========================================
+const callMistral = async (prompt) => {
+  const mistralEndpoint =
+    import.meta.env.VITE_MISTRAL_PROXY_URL || "/api/mistral/v1/chat/completions";
+
+  const mistralModels = (
+    import.meta.env.VITE_MISTRAL_MODELS ||
+    "mistral-small-latest,ministral-8b-latest"
+  )
+    .split(",")
+    .map((m) => m.trim())
+    .filter(Boolean);
+
+  const totalKeys = mistralApiKeys.length;
+  let lastMistralError = null;
+
+  for (let mIdx = 0; mIdx < mistralModels.length; mIdx++) {
+    const model = mistralModels[mIdx];
+    let triedAnyKeyForModel = false;
+
+    for (let kOffset = 0; kOffset < totalKeys; kOffset++) {
+      const keyIndex = (currentMistralClientIndex + kOffset) % totalKeys;
+      if (deadMistralKeys.has(keyIndex)) continue;
+      triedAnyKeyForModel = true;
+
+      const key = mistralApiKeys[keyIndex];
+
+      try {
+        console.log(
+          `🔷 [Mistral ${mIdx + 1}/${mistralModels.length}] Trying ${model} | Key ${keyIndex + 1}/${totalKeys}`
+        );
+
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 45000);
+
+        let response;
+        try {
+          response = await fetch(mistralEndpoint, {
+            method: "POST",
+            signal: controller.signal,
+            headers: {
+              Authorization: `Bearer ${key}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              model,
+              messages: [
+                {
+                  role: "system",
+                  content:
+                    "You are a strict JSON generator. Return ONLY one valid RFC 8259 JSON object with no markdown, no comments, and properly escaped quotes inside all string values.",
+                },
+                { role: "user", content: prompt },
+              ],
+              temperature: 0.1,
+              max_tokens: 8192,
+              response_format: { type: "json_object" },
+            }),
+          });
+        } finally {
+          clearTimeout(timeoutId);
+        }
+
+        if (!response.ok) {
+          const errText = await response.text();
+          const errorObj = new Error(`Mistral Error (${response.status}): ${errText}`);
+          errorObj.status = response.status;
+          throw errorObj;
+        }
+
+        const data = await response.json();
+        const choice = data?.choices?.[0];
+        if (choice?.finish_reason === "length") {
+          throw new Error(`Mistral (${model}) truncated response (finish_reason: length).`);
+        }
+
+        const validJson = extractAndValidateJson(choice?.message?.content);
+
+        currentMistralClientIndex = (keyIndex + 1) % totalKeys;
+        console.log(`✅ SUCCESS (Valid JSON): Mistral (${model}) | Key ${keyIndex + 1}`);
+        return validJson;
+      } catch (error) {
+        lastMistralError = error;
+        const status = error?.status ?? null;
+        const isTimeout = error?.name === "AbortError";
+        const isBadJson =
+          error instanceof SyntaxError ||
+          String(error?.message || "").includes("JSON") ||
+          String(error?.message || "").includes("truncated");
+
+        console.warn(
+          `⚠️ Mistral (${model}) Key ${keyIndex + 1} failed (${isTimeout ? "45s Timeout" : error.message}).`
+        );
+
+        if (String(error?.message || "").includes("Failed to fetch")) {
+          throw error;
+        }
+
+        if (status === 401) {
+          // Only 401 means the API key itself is invalid/revoked
+          deadMistralKeys.add(keyIndex);
+        } else if (
+          status === 403 || // Model not included in Free subscription tier — try next model!
+          isTimeout ||
+          isBadJson ||
+          status === 404 ||
+          status === 400 ||
+          status === 502 ||
+          status === 503
+        ) {
+          break;
+        } else if (status === 429) {
+          await delay(800);
+        }
+      }
+    }
+
+    if (!triedAnyKeyForModel) {
+      throw new Error("All Mistral API keys returned 401 (invalid or expired).");
+    }
+  }
+
+  throw lastMistralError;
+};
+
+// ==========================================
+// 4. SAMBANOVA CLOUD HANDLER (GEMMA 4 31B FIRST + LOW REASONING ON GPT-OSS-120B)
+// ==========================================
+const callSambaNova = async (prompt) => {
+  const sambaEndpoint =
+    import.meta.env.VITE_SAMBANOVA_PROXY_URL || "/api/sambanova/v1/chat/completions";
+
+  const sambaModels = (
+    import.meta.env.VITE_SAMBANOVA_MODELS ||
+    "gemma-4-31B-it,gpt-oss-120b"
+  )
+    .split(",")
+    .map((m) => m.trim())
+    .filter(Boolean);
+
+  const totalKeys = sambaNovaApiKeys.length;
+  let lastSambaError = null;
+
+  for (let mIdx = 0; mIdx < sambaModels.length; mIdx++) {
+    const model = sambaModels[mIdx];
+    let triedAnyKeyForModel = false;
+
+    for (let kOffset = 0; kOffset < totalKeys; kOffset++) {
+      const keyIndex = (currentSambaNovaClientIndex + kOffset) % totalKeys;
+      if (deadSambaNovaKeys.has(keyIndex)) continue;
+      triedAnyKeyForModel = true;
+
+      const key = sambaNovaApiKeys[keyIndex];
+
+      try {
+        console.log(
+          `⚡ [SambaNova ${mIdx + 1}/${sambaModels.length}] Trying ${model} | Key ${keyIndex + 1}/${totalKeys}`
+        );
+
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 45000);
+
+        const requestBody = {
+          model,
+          messages: [
+            {
+              role: "system",
+              content:
+                "You are a strict JSON generator. Return ONLY one valid RFC 8259 JSON object with no markdown, no comments, and properly escaped quotes inside all string values.",
+            },
+            { role: "user", content: prompt },
+          ],
+          temperature: 0.1,
+          max_tokens: 8192,
+          response_format: { type: "json_object" },
+        };
+
+        if (model.includes("gpt-oss")) {
+          requestBody.reasoning_effort = "low";
+        }
+
+        let response;
+        try {
+          response = await fetch(sambaEndpoint, {
+            method: "POST",
+            signal: controller.signal,
+            headers: {
+              Authorization: `Bearer ${key}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify(requestBody),
+          });
+        } finally {
+          clearTimeout(timeoutId);
+        }
+
+        if (!response.ok) {
+          const errText = await response.text();
+          const errorObj = new Error(`SambaNova Error (${response.status}): ${errText}`);
+          errorObj.status = response.status;
+          throw errorObj;
+        }
+
+        const data = await response.json();
+        const choice = data?.choices?.[0];
+        if (choice?.finish_reason === "length") {
+          throw new Error(`SambaNova (${model}) truncated response (finish_reason: length).`);
+        }
+
+        const validJson = extractAndValidateJson(choice?.message?.content);
+
+        currentSambaNovaClientIndex = (keyIndex + 1) % totalKeys;
+        console.log(`✅ SUCCESS (Valid JSON): SambaNova (${model}) | Key ${keyIndex + 1}`);
+        return validJson;
+      } catch (error) {
+        lastSambaError = error;
+        const status = error?.status ?? null;
+        const isTimeout = error?.name === "AbortError";
+        const isBadJson =
+          error instanceof SyntaxError ||
+          String(error?.message || "").includes("JSON") ||
+          String(error?.message || "").includes("truncated");
+
+        console.warn(
+          `⚠️ SambaNova (${model}) Key ${keyIndex + 1} failed (${isTimeout ? "45s Timeout" : error.message}).`
+        );
+
+        if (String(error?.message || "").includes("Failed to fetch")) {
+          throw error;
+        }
+
+        if (status === 401 || status === 403) {
+          deadSambaNovaKeys.add(keyIndex);
+        } else if (
+          isTimeout ||
+          isBadJson ||
+          status === 404 ||
+          status === 400 ||
+          status === 502 ||
+          status === 503
+        ) {
+          break;
+        } else if (status === 429) {
+          await delay(800);
+        }
+      }
+    }
+
+    if (!triedAnyKeyForModel) {
+      throw new Error("All SambaNova API keys returned 401/403 (invalid or restricted).");
+    }
+  }
+
+  throw lastSambaError;
+};
+
+// ==========================================
+// 5. OPENROUTER HANDLER (1M CONTEXT BACKUP + RESPONSE HEALING + REASONING BUDGET CAP)
 // ==========================================
 const callOpenRouter = async (prompt) => {
   const openRouterModels = (
     import.meta.env.VITE_OPENROUTER_MODELS ||
     [
-      "nvidia/nemotron-3.5-super-vl:free",       // Fast (~80 tok/s), 100% uptime, clean JSON
+      "nvidia/nemotron-3.5-super-vl:free",       // Fast (~80 tok/s), 1M context, reliable NVIDIA endpoint
+      "nvidia/nemotron-3-ultra-550b-a55b:free",  // Strongest Step 3 reasoning, 1M context
+      "nvidia/nemotron-3.5-lightning:free",      // Fast (~80 tok/s), 1M context NVIDIA backup
       "baidu/ernie-5.5-flash-preview:free",      // Very fast (~100-200 tok/s), 1M context
       "google/gemma-4-31b-it:free",              // Fast dense 31B, strong Malayalam/Hindi
-      "nvidia/nemotron-3-ultra-550b-a55b:free",  // Deep reasoning backup (slower)
       "google/gemma-4-26b-a4b-it:free",          // Final fast fallback
     ].join(",")
   )
@@ -156,7 +431,29 @@ const callOpenRouter = async (prompt) => {
         );
 
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 35000); // 35s max per model so UI never hangs
+        const timeoutMs = model.includes("ultra") ? 65000 : 45000;
+        const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
+        const requestBody = {
+          model,
+          messages: [
+            {
+              role: "system",
+              content:
+                "You are a strict JSON generator. Return ONLY one valid RFC 8259 JSON object with no markdown, no comments, concise reasoning strings, and properly escaped quotes inside all string values.",
+            },
+            { role: "user", content: prompt },
+          ],
+          temperature: 0.1,
+          max_tokens: 16384,
+          response_format: { type: "json_object" },
+          plugins: [{ id: "response-healing" }],
+        };
+
+        // Strictly cap hidden thinking tokens on Nemotron models so they never truncate JSON
+        if (model.includes("nemotron")) {
+          requestBody.reasoning = { max_tokens: 1024, exclude: true };
+        }
 
         let response;
         try {
@@ -166,25 +463,11 @@ const callOpenRouter = async (prompt) => {
             headers: {
               Authorization: `Bearer ${key}`,
               "Content-Type": "application/json",
-              "HTTP-Referer": typeof window !== "undefined" ? window.location.origin : "http://localhost",
+              "HTTP-Referer":
+                typeof window !== "undefined" ? window.location.origin : "http://localhost",
               "X-Title": "Rater Pro Workspace",
             },
-            body: JSON.stringify({
-              model,
-              messages: [
-                {
-                  role: "system",
-                  content:
-                    "You are a strict JSON generator. Return ONLY one valid RFC 8259 JSON object with no markdown, no comments, and properly escaped quotes inside all string values.",
-                },
-                { role: "user", content: prompt },
-              ],
-              temperature: 0.1,
-              max_tokens: 6144,
-              response_format: { type: "json_object" },
-              plugins: [{ id: "response-healing" }],
-              reasoning: { effort: "low", exclude: true },
-            }),
+            body: JSON.stringify(requestBody),
           });
         } finally {
           clearTimeout(timeoutId);
@@ -205,7 +488,6 @@ const callOpenRouter = async (prompt) => {
           throw new Error(`OpenRouter (${model}) truncated response (finish_reason: length).`);
         }
 
-        // Validate JSON syntax before accepting; broken JSON automatically moves to next model!
         const validJson = extractAndValidateJson(content);
 
         currentOpenRouterClientIndex = (keyIndex + 1) % totalKeys;
@@ -221,7 +503,7 @@ const callOpenRouter = async (prompt) => {
           String(error?.message || "").includes("truncated");
 
         console.warn(
-          `⚠️ OpenRouter (${model}) Key ${keyIndex + 1} failed (${isTimeout ? "35s Timeout" : status || error.message}).`
+          `⚠️ OpenRouter (${model}) Key ${keyIndex + 1} failed (${isTimeout ? "Timeout" : status || error.message}).`
         );
 
         if (status === 401 || status === 403) {
@@ -234,10 +516,12 @@ const callOpenRouter = async (prompt) => {
           status === 502 ||
           status === 503
         ) {
-          // Slow/broken/unavailable model — move straight to the next model
           break;
         } else if (status === 429) {
-          await delay(800);
+          await delay(400);
+          if (String(error?.message || "").toLowerCase().includes("upstream")) {
+            break;
+          }
         }
       }
     }
@@ -251,7 +535,7 @@ const callOpenRouter = async (prompt) => {
 };
 
 // ==========================================
-// 4. GEMINI API HANDLER (FINAL BACKUP IF BOTH GROQ & OPENROUTER FAIL)
+// 6. GEMINI API HANDLER (FINAL BACKUP IF ALL OTHER PROVIDERS FAIL)
 // ==========================================
 const getGeminiClient = (keyIndex) => {
   if (geminiApiKeys.length === 0) throw new Error("No Gemini API keys configured.");
@@ -349,8 +633,8 @@ const callGeminiCascade = async (prompt) => {
 
 // ==========================================
 // MASTER MULTI-PROVIDER AUTO-HEALING EXECUTOR
-// - First Steps (Step 1 & 2): Groq -> OpenRouter -> Gemini
-// - Last Step (Step 3):       OpenRouter -> Groq -> Gemini
+// - First Steps (Step 1 & 2): Groq -> Mistral -> SambaNova -> OpenRouter -> Gemini
+// - Last Step (Step 3):       Mistral -> SambaNova -> OpenRouter -> Groq -> Gemini
 // ==========================================
 export const executeWithAutoHealing = async (prompt) => {
   let lastError = null;
@@ -364,18 +648,22 @@ export const executeWithAutoHealing = async (prompt) => {
     `⚖️ LOAD BALANCER | ${isFinalStep ? "FINAL STEP (Step 3)" : "FIRST STEPS (Step 1/2)"} | Est. Input: ~${estimatedTokens} tokens`
   );
   console.log(
-    `Groq Keys: ${groqApiKeys.length} | OpenRouter Keys: ${openRouterApiKeys.length} | Gemini Keys: ${geminiApiKeys.length}`
+    `Groq: ${groqApiKeys.length} | Mistral: ${mistralApiKeys.length} | SambaNova: ${sambaNovaApiKeys.length} | OpenRouter: ${openRouterApiKeys.length} | Gemini: ${geminiApiKeys.length}`
   );
   console.log("==============================================");
 
   const providerOrder = isFinalStep
     ? [
+        { name: "Mistral", enabled: mistralApiKeys.length > 0, fn: callMistral },
+        { name: "SambaNova", enabled: sambaNovaApiKeys.length > 0, fn: callSambaNova },
         { name: "OpenRouter", enabled: openRouterApiKeys.length > 0, fn: callOpenRouter },
         { name: "Groq", enabled: groqApiKeys.length > 0, fn: callGroq },
         { name: "Gemini", enabled: geminiApiKeys.length > 0, fn: callGeminiCascade },
       ]
     : [
         { name: "Groq", enabled: groqApiKeys.length > 0, fn: callGroq },
+        { name: "Mistral", enabled: mistralApiKeys.length > 0, fn: callMistral },
+        { name: "SambaNova", enabled: sambaNovaApiKeys.length > 0, fn: callSambaNova },
         { name: "OpenRouter", enabled: openRouterApiKeys.length > 0, fn: callOpenRouter },
         { name: "Gemini", enabled: geminiApiKeys.length > 0, fn: callGeminiCascade },
       ];
@@ -393,6 +681,6 @@ export const executeWithAutoHealing = async (prompt) => {
   }
 
   throw new Error(
-    `CRITICAL: Workflow failed across Groq, OpenRouter, and Gemini. Last error: ${lastError?.message}`
+    `CRITICAL: Workflow failed across all providers. Last error: ${lastError?.message}`
   );
 };
